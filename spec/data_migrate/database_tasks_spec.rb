@@ -32,10 +32,13 @@ describe DataMigrate::DatabaseTasks do
     let(:invoking_environment) { "development" }
     let(:schema_versions) { [20200101000001, 20200101000003] }
     let(:archive_version) { 20200101000002 }
+    let(:excluded_database_name) { nil }
+    let(:exclusion_options) { {} }
 
     around do |example|
-      original_config = ActiveRecord::Base.connection_handler.retrieve_connection_pool("ActiveRecord::Base")&.db_config
+      original_variables = {}
       original_environment = ActiveRecord::Tasks::DatabaseTasks.env
+      original_config = ActiveRecord::Base.connection_handler.retrieve_connection_pool("ActiveRecord::Base")&.db_config
       original_variables = ENV.to_h.slice("SKIP_TEST_DATABASE", "DATABASE_URL", "VERSION", "SCOPE", "SCHEMA", "SCHEMA_FORMAT", "DATA_SCHEMA")
       original_variables.each_key { |key| ENV.delete(key) }
 
@@ -97,7 +100,8 @@ describe DataMigrate::DatabaseTasks do
         ["primary", "archive"].map do |name|
           ActiveRecord::DatabaseConfigurations::HashConfig.new(environment, name,
             adapter: "sqlite3", database: File.join(@directory, "#{environment}_#{name}.sqlite3"),
-            migrations_paths: name == "primary" ? primary_path : archive_path)
+            migrations_paths: name == "primary" ? primary_path : archive_path,
+            **(name == excluded_database_name ? exclusion_options : {}))
         end
       end
       allow(ActiveRecord::Base).to receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new(@db_configs))
@@ -115,14 +119,15 @@ describe DataMigrate::DatabaseTasks do
       allow(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump).and_call_original
 
       @db_configs.each do |db_config|
-        ActiveRecord::Base.establish_connection(db_config)
+        configuration = db_config.replica? ? db_config.configuration_hash.merge(replica: false) : db_config
+        ActiveRecord::Base.establish_connection(configuration)
         DataMigrate::RailsHelper.schema_migration.create_table
       end
       ActiveRecord::Base.establish_connection(invoking_environment.to_sym)
     end
 
     def expect_prepared(environment)
-      @db_configs.select { |config| config.env_name == environment }.each do |db_config|
+      ActiveRecord::Base.configurations.configs_for(env_name: environment).each do |db_config|
         subject.with_temporary_connection(db_config) do
           expected_versions = db_config.name == "primary" ? schema_versions : [archive_version]
           expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to match_array(expected_versions)
@@ -160,10 +165,7 @@ describe DataMigrate::DatabaseTasks do
 
     it "applies a pending test archive migration when development is already current" do
       subject.migrate_with_data
-      test_primary = @db_configs.find { |config| config.env_name == "test" && config.name == "primary" }
-      subject.with_temporary_connection(test_primary) do
-        subject.migrate_with_data(environment: "test")
-      end
+      subject.migrate_with_data(environment: "test")
       test_archive = @db_configs.find { |config| config.env_name == "test" && config.name == "archive" }
       subject.with_temporary_connection(test_archive) do |connection|
         connection.drop_table(:prepare_archives)
@@ -183,6 +185,56 @@ describe DataMigrate::DatabaseTasks do
       @db_configs.select { |config| config.env_name == "test" }.each do |db_config|
         subject.with_temporary_connection(db_config) do
           expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+        end
+      end
+    end
+
+    it "initializes and migrates only the explicitly selected environment and restores the entry connection" do
+      entry_config = ActiveRecord::Base.connection_db_config
+
+      subject.migrate_with_data(environment: "test")
+
+      expect_prepared("test")
+      expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+      @db_configs.select { |config| config.env_name == "development" }.each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+          expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+        end
+      end
+    end
+
+    [
+      ["task-disabled primary", "primary", { database_tasks: false }],
+      ["task-disabled secondary", "archive", { database_tasks: false }],
+      ["replica secondary", "archive", { replica: true }]
+    ].each do |description, database_name, options|
+      next if options.key?(:database_tasks) && !DataMigrate::RailsHelper.rails_version_equal_to_or_higher_than_7_0
+
+      context "with a #{description}" do
+        let(:excluded_database_name) { database_name }
+        let(:exclusion_options) { options }
+
+        it "prepares selected databases without initializing, migrating, or dumping excluded databases" do
+          entry_config = ActiveRecord::Base.connection_db_config
+
+          subject.prepare_all_with_data
+
+          expect_prepared("development")
+          expect_prepared("test")
+          expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+          expect(subject).not_to have_received(:initialize_database_with_schema).with(have_attributes(name: database_name))
+          expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema).with(have_attributes(name: database_name), anything)
+          @db_configs.select { |config| config.name == database_name }.each do |db_config|
+            subject.with_temporary_connection(db_config) do
+              expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+              expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+            end
+          end
+          if database_name == "primary"
+            expect(DataMigrate::Tasks::DataMigrateTasks).not_to have_received(:dump)
+            expect(File.exist?(File.join(@directory, "data_schema.rb"))).to be(false)
+          end
         end
       end
     end

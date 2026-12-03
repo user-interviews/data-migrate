@@ -59,6 +59,7 @@ module DataMigrate
       with_temporary_pool_for_each(env: environment) do |pool|
         db_config = pool.db_config
         if primary?(db_config)
+          DataMigrate::DataMigrator.create_data_schema_table
           versions_to_run = DataMigrate::DatabaseTasks.pending_data_migrations.map { |m| m[:version] }
           target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
@@ -187,8 +188,6 @@ module DataMigrate
     end
 
     def self.migrate_with_data(environment: ActiveRecord::Tasks::DatabaseTasks.env)
-      DataMigrate::DataMigrator.create_data_schema_table
-
       ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
 
       schema_mapped_versions = Hash.new { |h, k| h[k] = [] }
@@ -238,7 +237,6 @@ module DataMigrate
       seed = initialize_missing_databases_with_data_schema(db_configs)
 
       db_configs.map(&:env_name).uniq.each do |environment|
-        migration_class.establish_connection(environment.to_sym)
         migrate_with_data(environment: environment)
       end
 
@@ -257,14 +255,16 @@ module DataMigrate
 
         # data:dump should run against the primary environment connection,
         # not whichever temporary pool was used most recently.
-        migration_class.establish_connection(env.to_sym)
-        DataMigrate::Tasks::DataMigrateTasks.dump
+        if primary_db_config = db_configs.find { |db_config| db_config.env_name == env && primary?(db_config) }
+          with_temporary_pool(primary_db_config) do
+            DataMigrate::Tasks::DataMigrateTasks.dump
+          end
+        end
       end
 
       return unless seed
 
-      # seeds should run against the primary environment connection. data:dump can
-      # also switch ActiveRecord::Base to an override configuration.
+      # The entry connection may be secondary; seeds expect the invoking primary.
       migration_class.establish_connection(env.to_sym)
       load_seed
     ensure
