@@ -53,12 +53,13 @@ module DataMigrate
       end
     end
 
-    def db_configs_with_versions
+    def db_configs_with_versions(environment = ActiveRecord::Tasks::DatabaseTasks.env)
       db_configs_with_versions = Hash.new { |h, k| h[k] = [] }
 
-      with_temporary_pool_for_each do |pool|
+      with_temporary_pool_for_each(env: environment) do |pool|
         db_config = pool.db_config
-        if db_config.primary?
+        if primary?(db_config)
+          DataMigrate::DataMigrator.create_data_schema_table
           versions_to_run = DataMigrate::DatabaseTasks.pending_data_migrations.map { |m| m[:version] }
           target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
@@ -186,22 +187,30 @@ module DataMigrate
       sort&.downcase == "asc" ? sort_migrations(migrations) : sort_migrations(migrations).reverse
     end
 
-    def self.migrate_with_data
-      DataMigrate::DataMigrator.create_data_schema_table
+    def self.primary_database_selected?
+      ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env).any? do |db_config|
+        primary?(db_config)
+      end
+    end
 
+    def self.migrate_with_data(environment: ActiveRecord::Tasks::DatabaseTasks.env)
       ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
 
-      # 7.2 removes the param for db_configs_with_versions in https://github.com/rails/rails/commit/9572fcb4a0bd5396436689a6a42613886871cd81
-      # 7.1 stable backported the change in https://github.com/rails/rails/commit/c53ec4b60980036b43528829d4b0b7457f759224
-      schema_mapped_versions = if Gem::Dependency.new("railties", ">= 7.1.4").match?("railties", Gem.loaded_specs["railties"].version, true)
-        ActiveRecord::Tasks::DatabaseTasks.db_configs_with_versions
-      else
-        db_configs = ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env)
+      schema_mapped_versions = Hash.new { |h, k| h[k] = [] }
+      with_temporary_pool_for_each(env: environment) do |pool|
+        # Migration contexts moved from connections to pools in Rails 7.2.
+        context = pool.respond_to?(:migration_context) ? pool.migration_context : pool.connection.migration_context
+        versions_to_run = context.migrations.map(&:version) - context.get_all_versions
+        target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
-        ActiveRecord::Tasks::DatabaseTasks.db_configs_with_versions(db_configs)
+        versions_to_run.each do |version|
+          next if target_version && target_version != version
+
+          schema_mapped_versions[version] << pool.db_config
+        end
       end
 
-      data_mapped_versions = DataMigrate::DatabaseTasks.db_configs_with_versions
+      data_mapped_versions = DataMigrate::DatabaseTasks.db_configs_with_versions(environment)
 
       mapped_versions = schema_mapped_versions.merge(data_mapped_versions) do |_key, schema_db_configs, data_db_configs|
         schema_db_configs + data_db_configs
@@ -216,8 +225,16 @@ module DataMigrate
           DataMigrate::DatabaseTasks.with_temporary_connection(db_config) do
             if is_data_migration
               DataMigrate::DataMigrator.run(:up, DataMigrate::DatabaseTasks.data_migrations_path, version)
-            else
+            elsif DataMigrate::RailsHelper.rails_version_equal_to_or_higher_than_7_0
               ActiveRecord::Tasks::DatabaseTasks.migrate(version)
+            else
+              migration_connection.migration_context.run(:up, version)
+              ActiveRecord::Base.clear_cache!
+            end
+
+            # Before Rails 7.0.5, migrations record the process environment instead of the database's.
+            if ActiveRecord.gem_version < Gem::Version.new("7.0.5")
+              DataMigrate::RailsHelper.internal_metadata[:environment] = db_config.env_name
             end
           end
         end
@@ -225,12 +242,20 @@ module DataMigrate
     end
 
     def self.prepare_all_with_data
-      seed = initialize_missing_databases_with_data_schema
+      original_db_config = migration_class.connection_db_config
+      db_configs = []
+      each_current_configuration(env) { |db_config| db_configs << db_config }
+      seed = initialize_missing_databases_with_data_schema(db_configs)
 
-      migrate_with_data
+      db_configs.map(&:env_name).uniq.each do |environment|
+        migrate_with_data(environment: environment)
+      end
 
       if dump_schema_after_migration?
-        each_current_configuration(env) do |db_config|
+        db_configs.each do |db_config|
+          # Development and test commonly share dump paths; publish only the invoking environment.
+          next unless db_config.env_name == env
+
           with_temporary_pool(db_config) do
             ActiveRecord::Tasks::DatabaseTasks.dump_schema(
               db_config,
@@ -241,22 +266,26 @@ module DataMigrate
 
         # data:dump should run against the primary environment connection,
         # not whichever temporary pool was used most recently.
-        migration_class.establish_connection(env.to_sym)
-        DataMigrate::Tasks::DataMigrateTasks.dump
+        if primary_db_config = db_configs.find { |db_config| db_config.env_name == env && primary?(db_config) }
+          with_temporary_pool(primary_db_config) do
+            DataMigrate::Tasks::DataMigrateTasks.dump
+          end
+        end
       end
 
       return unless seed
 
-      # seeds should run against the primary environment connection. data:dump can
-      # also switch ActiveRecord::Base to an override configuration.
+      # The entry connection may be secondary; seeds expect the invoking primary.
       migration_class.establish_connection(env.to_sym)
       load_seed
+    ensure
+      migration_class.establish_connection(original_db_config) if original_db_config
     end
 
-    def self.initialize_missing_databases_with_data_schema
+    def self.initialize_missing_databases_with_data_schema(db_configs)
       seed = false
 
-      each_current_configuration(env) do |db_config|
+      db_configs.each do |db_config|
         seed = initialize_database_with_schema(db_config) || seed
       end
 

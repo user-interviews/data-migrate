@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "rake"
+require "tmpdir"
 
 describe DataMigrate::DatabaseTasks do
   let(:subject) { DataMigrate::DatabaseTasks }
@@ -25,6 +27,339 @@ describe DataMigrate::DatabaseTasks do
     )
     config_obj = ActiveRecord::DatabaseConfigurations.new([hash_config])
     allow(ActiveRecord::Base).to receive(:configurations).and_return(config_obj)
+  end
+
+  describe "preparing multiple environments" do
+    let(:invoking_environment) { "development" }
+    let(:schema_versions) { [20200101000001, 20200101000003] }
+    let(:archive_version) { 20200101000002 }
+    let(:excluded_database_name) { nil }
+    let(:exclusion_options) { {} }
+
+    around do |example|
+      original_variables = {}
+      original_environment = ActiveRecord::Tasks::DatabaseTasks.env
+      original_config = ActiveRecord::Base.connection_handler.retrieve_connection_pool("ActiveRecord::Base")&.db_config
+      original_variables = ENV.to_h.slice("SKIP_TEST_DATABASE", "DATABASE_URL", "VERSION", "SCOPE", "SCHEMA", "SCHEMA_FORMAT", "DATA_SCHEMA")
+      original_variables.each_key { |key| ENV.delete(key) }
+
+      Dir.mktmpdir("data-migrate-prepare") do |directory|
+        @directory = directory
+        example.run
+      ensure
+        ActiveRecord::Base.connection_handler.clear_all_connections!
+        ActiveRecord::Base.establish_connection(original_config) if original_config
+      end
+    ensure
+      ActiveRecord::Tasks::DatabaseTasks.env = original_environment
+      original_variables.each { |key, value| ENV[key] = value }
+    end
+
+    before do
+      primary_path = File.join(@directory, "migrate")
+      archive_path = File.join(@directory, "archive_migrate")
+      data_path = File.join(@directory, "data")
+      [primary_path, archive_path, data_path].each { |path| Dir.mkdir(path) }
+      File.write(File.join(primary_path, "20200101000001_prepare_records.rb"), <<~RUBY)
+        class PrepareRecords < ActiveRecord::Migration[6.1]
+          def change
+            create_table(:prepare_records) { |t| t.string :value }
+          end
+        end
+      RUBY
+      File.write(File.join(data_path, "20200101000001_prepare_insert.rb"), <<~RUBY)
+        class PrepareInsert < ActiveRecord::Migration[6.1]
+          def up
+            execute "INSERT INTO prepare_records (value) VALUES ('first')"
+          end
+        end
+      RUBY
+      File.write(File.join(primary_path, "20200101000003_prepare_stage.rb"), <<~RUBY)
+        class PrepareStage < ActiveRecord::Migration[6.1]
+          def up
+            raise "data migration ran out of order" unless select_value("SELECT value FROM prepare_records") == "first"
+            add_column :prepare_records, :stage, :string
+          end
+        end
+      RUBY
+      File.write(File.join(data_path, "20200101000003_prepare_finish.rb"), <<~RUBY)
+        class PrepareFinish < ActiveRecord::Migration[6.1]
+          def up
+            execute "UPDATE prepare_records SET stage = 'finished'"
+          end
+        end
+      RUBY
+      File.write(File.join(archive_path, "20200101000002_prepare_archive.rb"), <<~RUBY)
+        class PrepareArchive < ActiveRecord::Migration[6.1]
+          def change
+            create_table :prepare_archives
+          end
+        end
+      RUBY
+
+      @db_configs = ["development", "test"].flat_map do |environment|
+        ["primary", "archive"].map do |name|
+          ActiveRecord::DatabaseConfigurations::HashConfig.new(environment, name,
+            adapter: "sqlite3", database: File.join(@directory, "#{environment}_#{name}.sqlite3"),
+            migrations_paths: name == "primary" ? primary_path : archive_path,
+            **(name == excluded_database_name ? exclusion_options : {}))
+        end
+      end
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new(@db_configs))
+      allow(subject).to receive(:env).and_return(invoking_environment)
+      ActiveRecord::Tasks::DatabaseTasks.env = invoking_environment
+      [subject, ActiveRecord::Tasks::DatabaseTasks].each do |tasks|
+        allow(tasks).to receive(:db_dir).and_return(@directory)
+      end
+      allow(ActiveRecord::Tasks::DatabaseTasks).to receive(:migrations_paths).and_return([primary_path])
+      allow(subject).to receive(:data_migrations_path).and_return([data_path])
+      allow(subject).to receive(:load_seed)
+      allow(subject).to receive(:initialize_database_with_schema).and_call_original
+      allow(subject).to receive(:migrate_with_data).and_call_original
+      allow(ActiveRecord::Tasks::DatabaseTasks).to receive(:dump_schema).and_call_original
+      allow(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump).and_call_original
+
+      @db_configs.each do |db_config|
+        configuration = db_config.replica? ? db_config.configuration_hash.merge(replica: false) : db_config
+        ActiveRecord::Base.establish_connection(configuration)
+        DataMigrate::RailsHelper.schema_migration.create_table
+      end
+      ActiveRecord::Base.establish_connection(invoking_environment.to_sym)
+    end
+
+    def expect_prepared(environment)
+      ActiveRecord::Base.configurations.configs_for(env_name: environment).each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expected_versions = db_config.name == "primary" ? schema_versions : [archive_version]
+          expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to match_array(expected_versions)
+          if db_config.name == "primary"
+            expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
+            expect(ActiveRecord::Base.connection.select_value("SELECT stage FROM prepare_records")).to eq("finished")
+          else
+            expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+          end
+        end
+      end
+    end
+
+    it "migrates schema and data in order in both environments before dumping only development" do
+      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
+      ActiveRecord::Base.establish_connection(entry_config)
+      expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:dump_schema).with(anything, anything).twice.and_wrap_original do |method, *args|
+        expect_prepared("development")
+        expect_prepared("test")
+        expect(args.first.env_name).to eq("development")
+        method.call(*args)
+      end
+      expect(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump).and_wrap_original do |method|
+        expect(ActiveRecord::Base.connection_db_config.env_name).to eq("development")
+        method.call
+      end
+
+      subject.prepare_all_with_data
+
+      expect(File.read(File.join(@directory, "schema.rb"))).to include("prepare_records")
+      expect(File.read(File.join(@directory, "archive_schema.rb"))).to include("prepare_archives")
+      expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
+      expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+    end
+
+    it "applies a pending test archive migration when development is already current" do
+      subject.migrate_with_data
+      subject.migrate_with_data(environment: "test")
+      test_archive = @db_configs.find { |config| config.env_name == "test" && config.name == "archive" }
+      subject.with_temporary_connection(test_archive) do |connection|
+        connection.drop_table(:prepare_archives)
+        connection.execute("DELETE FROM schema_migrations")
+      end
+
+      subject.prepare_all_with_data
+
+      expect_prepared("development")
+      expect_prepared("test")
+    end
+
+    it "keeps ordinary migration scoped to development" do
+      subject.migrate_with_data
+
+      expect_prepared("development")
+      @db_configs.select { |config| config.env_name == "test" }.each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+        end
+      end
+    end
+
+    describe "db:migrate:with_data" do
+      around do |example|
+        Rake.with_application do
+          %w[environment db:load_config db:_dump].each { |name| Rake::Task.define_task(name) }
+          load File.expand_path("../../tasks/databases.rake", __dir__)
+          example.run
+        end
+      end
+
+      it "writes the data dump when the primary is selected" do
+        Rake::Task["db:migrate:with_data"].invoke
+
+        expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
+      end
+
+      if DataMigrate::RailsHelper.rails_version_equal_to_or_higher_than_7_0
+        context "when database tasks are disabled for the primary" do
+          let(:excluded_database_name) { "primary" }
+          let(:exclusion_options) { { database_tasks: false } }
+
+          it "migrates the secondary and preserves the existing data dump" do
+            dump_path = File.join(@directory, "data_schema.rb")
+            File.write(dump_path, "existing data dump")
+
+            Rake::Task["db:migrate:with_data"].invoke
+
+            expect_prepared("development")
+            expect(File.read(dump_path)).to eq("existing data dump")
+          end
+        end
+      end
+    end
+
+    it "initializes and migrates only the explicitly selected environment and restores the entry connection" do
+      entry_config = ActiveRecord::Base.connection_db_config
+
+      subject.migrate_with_data(environment: "test")
+
+      expect_prepared("test")
+      expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+      @db_configs.select { |config| config.env_name == "development" }.each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+          expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+        end
+      end
+    end
+
+    [
+      ["task-disabled primary", "primary", { database_tasks: false }],
+      ["task-disabled secondary", "archive", { database_tasks: false }],
+      ["replica secondary", "archive", { replica: true }]
+    ].each do |description, database_name, options|
+      next if options.key?(:database_tasks) && !DataMigrate::RailsHelper.rails_version_equal_to_or_higher_than_7_0
+
+      context "with a #{description}" do
+        let(:excluded_database_name) { database_name }
+        let(:exclusion_options) { options }
+
+        it "prepares selected databases without initializing, migrating, or dumping excluded databases" do
+          entry_config = ActiveRecord::Base.connection_db_config
+
+          subject.prepare_all_with_data
+
+          expect_prepared("development")
+          expect_prepared("test")
+          expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+          expect(subject).not_to have_received(:initialize_database_with_schema).with(have_attributes(name: database_name))
+          expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema).with(have_attributes(name: database_name), anything)
+          @db_configs.select { |config| config.name == database_name }.each do |db_config|
+            subject.with_temporary_connection(db_config) do
+              expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+              expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+            end
+          end
+          if database_name == "primary"
+            expect(DataMigrate::Tasks::DataMigrateTasks).not_to have_received(:dump)
+            expect(File.exist?(File.join(@directory, "data_schema.rb"))).to be(false)
+          end
+        end
+      end
+    end
+
+    it "preserves VERSION filtering for schema and data migrations" do
+      ENV["VERSION"] = schema_versions.first.to_s
+
+      subject.migrate_with_data
+
+      expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
+      expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
+      expect(ActiveRecord::Base.connection.column_exists?(:prepare_records, :stage)).to be(false)
+    ensure
+      ENV.delete("VERSION")
+    end
+
+    it "records each database's environment when preparing test from a development process" do
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("development"))
+
+      subject.prepare_all_with_data
+
+      @db_configs.each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expect(DataMigrate::RailsHelper.internal_metadata[:environment]).to eq(db_config.env_name)
+        end
+      end
+
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("test"))
+      ActiveRecord::Tasks::DatabaseTasks.env = "test"
+      ActiveRecord::Base.establish_connection(:test)
+
+      expect { ActiveRecord::Tasks::DatabaseTasks.check_protected_environments! }.not_to raise_error
+    end
+
+    context "when invoked for test" do
+      let(:invoking_environment) { "test" }
+
+      it "prepares test without visiting development" do
+        expect(subject).not_to receive(:initialize_database_with_schema).with(have_attributes(env_name: "development"))
+        expect(subject).not_to receive(:migrate_with_data).with(environment: "development")
+        subject.prepare_all_with_data
+
+        expect_prepared("test")
+        expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema).with(have_attributes(env_name: "development"), anything)
+      end
+    end
+
+    ["SKIP_TEST_DATABASE", "DATABASE_URL"].each do |variable|
+      it "excludes test when #{variable} is set" do
+        ENV[variable] = variable == "DATABASE_URL" ? "sqlite3:#{@directory}/development_primary.sqlite3" : "1"
+        expect(subject).not_to receive(:initialize_database_with_schema).with(have_attributes(env_name: "test"))
+        expect(subject).not_to receive(:migrate_with_data).with(environment: "test")
+
+        subject.prepare_all_with_data
+
+        expect_prepared("development")
+        expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema).with(have_attributes(env_name: "test"), anything)
+      ensure
+        ENV.delete(variable)
+      end
+    end
+
+    it "does not dump after a migration failure and restores the entry connection" do
+      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
+      ActiveRecord::Base.establish_connection(entry_config)
+      allow(DataMigrate::DataMigrator).to receive(:run).and_wrap_original do |method, *args|
+        raise "test migration failed" if ActiveRecord::Base.connection_db_config.env_name == "test"
+
+        method.call(*args)
+      end
+
+      expect { subject.prepare_all_with_data }.to raise_error("test migration failed")
+
+      expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema)
+      expect(DataMigrate::Tasks::DataMigrateTasks).not_to have_received(:dump)
+      expect(subject).not_to have_received(:load_seed)
+      expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+      expect(ActiveRecord::Tasks::DatabaseTasks.env).to eq("development")
+    end
+
+    it "restores the entry connection when data dumping switches connections and fails" do
+      entry_config = ActiveRecord::Base.connection_db_config
+      allow(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump) do
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+        raise "data dump failed"
+      end
+
+      expect { subject.prepare_all_with_data }.to raise_error("data dump failed")
+
+      expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+    end
   end
 
   context "migrations" do
@@ -155,7 +490,7 @@ describe DataMigrate::DatabaseTasks do
 
       let(:primary_pool) { double("PrimaryConnectionPool") }
       let(:secondary_pool) { double("SecondaryConnectionPool") }
-      let(:migration_class) { class_double(ActiveRecord::Base, establish_connection: true) }
+      let(:migration_class) { class_double(ActiveRecord::Base, establish_connection: true, connection_db_config: primary_db_config) }
       let(:primary_structure_path) { "spec/db/schema.rb" }
       let(:secondary_structure_path) { "spec/db/secondary_schema.rb" }
       let(:primary_data_schema_path) { "spec/db/data_schema.rb" }
@@ -237,7 +572,8 @@ describe DataMigrate::DatabaseTasks do
         expect(subject).to have_received(:load).with(primary_data_schema_path).once
         expect(subject).to have_received(:migrate_with_data)
         expect(DataMigrate::Tasks::DataMigrateTasks).to have_received(:dump)
-        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).twice
+        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).at_least(:once)
+        expect(migration_class).to have_received(:establish_connection).with(primary_db_config)
         expect(subject).to have_received(:load_seed)
       end
 
@@ -253,7 +589,8 @@ describe DataMigrate::DatabaseTasks do
 
         subject.prepare_all_with_data
 
-        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).twice
+        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).at_least(:once)
+        expect(migration_class).to have_received(:establish_connection).with(primary_db_config)
       ensure
         DataMigrate.config.db_configuration = nil
       end
@@ -270,7 +607,8 @@ describe DataMigrate::DatabaseTasks do
         expect(subject).to have_received(:load).with(primary_data_schema_path).once
         expect(subject).to have_received(:migrate_with_data)
         expect(DataMigrate::Tasks::DataMigrateTasks).not_to have_received(:dump)
-        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).once
+        expect(migration_class).to have_received(:establish_connection).with(subject.env.to_sym).at_least(:once)
+        expect(migration_class).to have_received(:establish_connection).with(primary_db_config)
         expect(subject).to have_received(:load_seed)
       end
 
