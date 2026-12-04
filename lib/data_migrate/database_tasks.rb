@@ -187,6 +187,12 @@ module DataMigrate
       sort&.downcase == "asc" ? sort_migrations(migrations) : sort_migrations(migrations).reverse
     end
 
+    def self.primary_database_selected?
+      ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env).any? do |db_config|
+        primary?(db_config)
+      end
+    end
+
     def self.migrate_with_data(environment: ActiveRecord::Tasks::DatabaseTasks.env)
       ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
 

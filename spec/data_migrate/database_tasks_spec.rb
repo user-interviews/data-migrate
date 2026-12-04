@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "rake"
 require "tmpdir"
 
 describe DataMigrate::DatabaseTasks do
@@ -185,6 +186,39 @@ describe DataMigrate::DatabaseTasks do
       @db_configs.select { |config| config.env_name == "test" }.each do |db_config|
         subject.with_temporary_connection(db_config) do
           expect(DataMigrate::RailsHelper.schema_migration.normalized_versions).to be_empty
+        end
+      end
+    end
+
+    describe "db:migrate:with_data" do
+      around do |example|
+        Rake.with_application do
+          %w[environment db:load_config db:_dump].each { |name| Rake::Task.define_task(name) }
+          load File.expand_path("../../tasks/databases.rake", __dir__)
+          example.run
+        end
+      end
+
+      it "writes the data dump when the primary is selected" do
+        Rake::Task["db:migrate:with_data"].invoke
+
+        expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
+      end
+
+      if DataMigrate::RailsHelper.rails_version_equal_to_or_higher_than_7_0
+        context "when database tasks are disabled for the primary" do
+          let(:excluded_database_name) { "primary" }
+          let(:exclusion_options) { { database_tasks: false } }
+
+          it "migrates the secondary and preserves the existing data dump" do
+            dump_path = File.join(@directory, "data_schema.rb")
+            File.write(dump_path, "existing data dump")
+
+            Rake::Task["db:migrate:with_data"].invoke
+
+            expect_prepared("development")
+            expect(File.read(dump_path)).to eq("existing data dump")
+          end
         end
       end
     end
