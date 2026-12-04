@@ -225,6 +225,11 @@ module DataMigrate
               migration_connection.migration_context.run(:up, version)
               ActiveRecord::Base.clear_cache!
             end
+
+            # Before Rails 7.0.5, migrations record the process environment instead of the database's.
+            if ActiveRecord.gem_version < Gem::Version.new("7.0.5")
+              DataMigrate::RailsHelper.internal_metadata[:environment] = db_config.env_name
+            end
           end
         end
       end

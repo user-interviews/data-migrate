@@ -251,6 +251,24 @@ describe DataMigrate::DatabaseTasks do
       ENV.delete("VERSION")
     end
 
+    it "records each database's environment when preparing test from a development process" do
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("development"))
+
+      subject.prepare_all_with_data
+
+      @db_configs.each do |db_config|
+        subject.with_temporary_connection(db_config) do
+          expect(DataMigrate::RailsHelper.internal_metadata[:environment]).to eq(db_config.env_name)
+        end
+      end
+
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("test"))
+      ActiveRecord::Tasks::DatabaseTasks.env = "test"
+      ActiveRecord::Base.establish_connection(:test)
+
+      expect { ActiveRecord::Tasks::DatabaseTasks.check_protected_environments! }.not_to raise_error
+    end
+
     context "when invoked for test" do
       let(:invoking_environment) { "test" }
 
