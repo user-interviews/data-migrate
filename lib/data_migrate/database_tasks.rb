@@ -329,7 +329,9 @@ module DataMigrate
       )
 
       data_db_config = data_database_config(db_config.env_name)
-      return unless data_db_config&.configuration_hash == db_config.configuration_hash
+      # A data database override can omit Rails options without changing the database it connects to.
+      rails_options = [:pool, :migrations_paths]
+      return unless data_db_config&.configuration_hash&.except(*rails_options) == db_config.configuration_hash.except(*rails_options)
 
       data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
       return unless File.exist?(data_schema_path)

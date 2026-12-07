@@ -100,7 +100,7 @@ describe DataMigrate::DatabaseTasks do
       @db_configs = ["development", "test"].flat_map do |environment|
         ["primary", "archive"].map do |name|
           ActiveRecord::DatabaseConfigurations::HashConfig.new(environment, name,
-            adapter: "sqlite3", database: File.join(@directory, "#{environment}_#{name}.sqlite3"),
+            adapter: "sqlite3", database: File.join(@directory, "#{environment}_#{name}.sqlite3"), pool: 2,
             migrations_paths: name == "primary" ? primary_path : archive_path,
             **(name == excluded_database_name ? exclusion_options : {}))
         end
@@ -206,6 +206,52 @@ describe DataMigrate::DatabaseTasks do
       end
       expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
       expect(ActiveRecord::Base.connection_db_config.env_name).to eq("development")
+    end
+
+    context "when restoring a blank archive from schema dumps" do
+      let(:archive_config) { ActiveRecord::Base.configurations.configs_for(env_name: "development", name: "archive") }
+      let(:data_db_config) { archive_config }
+
+      before do
+        DataMigrate.config.db_configuration = data_db_config.configuration_hash.slice(:adapter, :database)
+        DataMigrate.config.data_migrations_path = subject.data_migrations_path
+        File.delete(File.join(@directory, "migrate", "20200101000003_prepare_stage.rb"))
+        subject.with_temporary_connection(archive_config) { |connection| connection.drop_table(:schema_migrations) }
+        File.write(File.join(@directory, "archive_schema.rb"), <<~RUBY)
+          ActiveRecord::Schema[6.1].define(version: #{archive_version}) do
+            create_table(:prepare_records) do |table|
+              table.string :value
+              table.string :stage
+            end
+          end
+        RUBY
+        File.write(File.join(@directory, "data_schema.rb"), "DataMigrate::Data.define(version: #{schema_versions.last})")
+      end
+
+      it "restores data versions without replaying migrations when the override omits Rails options" do
+        subject.prepare_all_with_data
+
+        subject.with_temporary_connection(archive_config) do |connection|
+          expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
+          expect(connection.select_values("SELECT value FROM prepare_records")).to be_empty
+        end
+      end
+
+      context "when the data database points elsewhere" do
+        let(:data_db_config) { ActiveRecord::Base.configurations.configs_for(env_name: "development", name: "primary") }
+
+        it "restores the archive schema without stamping data versions onto it" do
+          DataMigrate::DataMigrator.create_data_schema_table
+          schema_versions.each { |version| DataMigrate::RailsHelper.data_schema_migration.create_version(version.to_s) }
+
+          subject.prepare_all_with_data
+
+          subject.with_temporary_connection(archive_config) do |connection|
+            expect(connection.table_exists?(:prepare_records)).to be(true)
+            expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+          end
+        end
+      end
     end
 
     it "keeps ordinary migration scoped to development" do
