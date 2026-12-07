@@ -657,6 +657,38 @@ describe DataMigrate::DatabaseTasks do
         expect(ActiveRecord::Base.connection.table_exists?(:prepare_records)).to be(true)
       end
 
+      it "restores the entry connection when a data migration removes its pool and raises" do
+        entry_config = ActiveRecord::Base.connection_db_config
+        File.write(File.join(subject.data_migrations_path.first, "20200101000004_prepare_remove_connection.rb"), <<~RUBY)
+          class PrepareRemoveConnection < ActiveRecord::Migration[6.1]
+            disable_ddl_transaction!
+
+            def up
+              ActiveRecord::Base.remove_connection
+              raise "data migration removed its pool"
+            end
+          end
+        RUBY
+
+        expect { subject.migrate_with_data }.to raise_error(/data migration removed its pool/)
+
+        expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+        expect(ActiveRecord::Base.connection.table_exists?(:prepare_records)).to be(true)
+      end
+
+      it "restores the entry connection when the Rails dump removes its pool and raises" do
+        entry_config = ActiveRecord::Base.connection_db_config
+        Rake::Task["db:_dump"].enhance do
+          ActiveRecord::Base.remove_connection
+          raise "Rails dump removed its pool"
+        end
+
+        expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error("Rails dump removed its pool")
+
+        expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+        expect(ActiveRecord::Base.connection.table_exists?(:prepare_records)).to be(true)
+      end
+
       it "writes the data dump beside the schema path selected by Rails" do
         snapshot_directory = File.join(@directory, "snapshots")
         Dir.mkdir(snapshot_directory)

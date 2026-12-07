@@ -200,9 +200,18 @@ module DataMigrate
         with_temporary_pool(db_config, &block)
       end
     ensure
-      if original_db_config && migration_class.connection_db_config != original_db_config
-        migration_class.establish_connection(original_db_config)
+      restore_migration_connection(original_db_config)
+    end
+
+    def self.restore_migration_connection(original_db_config)
+      return unless original_db_config
+
+      current_db_config = begin
+        migration_class.connection_db_config
+      rescue ActiveRecord::ConnectionNotEstablished
+        nil
       end
+      migration_class.establish_connection(original_db_config) if current_db_config != original_db_config
     end
 
     def self.run_data_migration(direction, version, db_config)
@@ -287,9 +296,7 @@ module DataMigrate
         DataMigrate::Tasks::DataMigrateTasks.dump(filename: filename)
       end
     ensure
-      if original_db_config && migration_class.connection_db_config != original_db_config
-        migration_class.establish_connection(original_db_config)
-      end
+      restore_migration_connection(original_db_config)
     end
 
     def self.existing_paired_data_schema
@@ -608,6 +615,7 @@ module DataMigrate
     private_class_method :data_migration_versions_from,
       :same_database_config?,
       :with_data_pool,
+      :restore_migration_connection,
       :run_data_migration,
       :record_migration_environment,
       :primary_database_config,
