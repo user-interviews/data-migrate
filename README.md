@@ -36,7 +36,11 @@ table to track all migrations.
 
 ## Rails Support
 
-Support Rails 6.1 through 8.0
+Support Rails 7.0 through 8.1
+
+```ruby
+gem 'data_migrate', '~> 11.4'
+```
 
 For **Rails 6.0** support, please use gem version `9.1.x`:
 
@@ -130,6 +134,21 @@ end
 
 ```
 
+### Checking for pending data migrations on page load
+
+Rails raises an error on page load when schema migrations are pending (`config.active_record.migration_error = :page_load`). You can get the same behavior for data migrations:
+
+```ruby
+# config/initializers/data_migrate.rb
+DataMigrate.configure do |config|
+  config.pending_migration_error = :page_load if Rails.env.development?
+end
+```
+
+When data migrations are pending, requests raise `DataMigrate::PendingMigrationError`, which lists them and offers a "Run pending data migrations" button on the error page. Like its Rails counterpart, the check runs on every request while data migrations are pending; once they have run, it only queries the database again when the files in `data_migrations_path` change. Pending schema migrations are still reported first.
+
+This option is disabled by default and is intended for development only. `DataMigrate::CheckPending` is listed in `bin/rails middleware` either way, but when the option is disabled it is not built and adds nothing to requests.
+
 ## Capistrano Support
 
 The gem comes with a capistrano task that can be used instead of `capistrano/rails/migrations`.
@@ -163,7 +182,6 @@ Then, in the Engine's `db/data` folder, you can add data migrations and run them
 Run tests for a specific version of Rails
 
 ```
-bundle exec appraisal rails-6.1 rspec
 bundle exec appraisal rails-7.0 rspec
 bundle exec appraisal rails-7.1 rspec
 bundle exec appraisal rails-7.2 rspec

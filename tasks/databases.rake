@@ -8,7 +8,7 @@ namespace :db do
     task :with_data => :load_config do
       DataMigrate::DatabaseTasks.migrate_with_data
       Rake::Task["db:_dump"].invoke
-      Rake::Task["data:dump"].invoke if DataMigrate::DatabaseTasks.primary_database_selected?
+      Rake::Task["data:dump"].invoke if DataMigrate::DatabaseTasks.data_database_selected?
     end
 
     namespace :redo do

@@ -1,5 +1,15 @@
 # Changelog
 
+# Unreleased
+- Drop support for Rails 6.1, whose `db:schema:load:with_data` and `db:prepare:with_data` crashed - Fixes #295 https://github.com/ilyakatz/data-migrate/issues/295 & Fixes #302 https://github.com/ilyakatz/data-migrate/issues/302
+- Store the checksum of `schema.rb` instead of its path when loading `data_schema.rb`
+
+# 11.4.0
+- Make `status` command find migrations in subdirectories https://github.com/ilyakatz/data-migrate/pull/367
+- Honor `DataMigrate.config.db_configuration` when running data migrations - #373 https://github.com/ilyakatz/data-migrate/pull/373
+- Add `pending_migration_error = :page_load` option to raise an error on page load when data migrations are pending https://github.com/ilyakatz/data-migrate/pull/374
+- Fix `ActiveRecord::StatementInvalid` when checking for pending data migrations before the data_migrations table exists https://github.com/ilyakatz/data-migrate/pull/374
+
 # 11.3.1
 - Schema version -- do formatted version like activerecord https://github.com/ilyakatz/data-migrate/pull/363
 - Resolve ActiveSupport::Configurable deprecation in Rails 8.2 https://github.com/ilyakatz/data-migrate/pull/365
