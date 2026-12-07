@@ -293,6 +293,13 @@ module DataMigrate
     end
 
     def self.validate_data_schema_path(path)
+      collision = protected_rails_schema_paths.find { |schema_path| same_file?(path, schema_path) }
+      return unless collision
+
+      raise "Set DATA_SCHEMA to a separate path. #{path} would use the Rails schema dump #{collision} as data history."
+    end
+
+    def self.protected_rails_schema_paths
       explicit_schema_path = ENV["SCHEMA"]
       format_override = ENV["SCHEMA_FORMAT"]&.to_sym
       schema_paths = ActiveRecord::Base.configurations.configs_for.flat_map do |db_config|
@@ -305,10 +312,7 @@ module DataMigrate
         end
       end
       schema_paths << explicit_schema_path if explicit_schema_path
-      collision = schema_paths.find { |schema_path| same_file?(path, schema_path) }
-      return unless collision
-
-      raise "Set DATA_SCHEMA to a separate path. #{path} would use the Rails schema dump #{collision} as data history."
+      schema_paths
     end
 
     def self.configured_schema_dump_path(db_config, format)
@@ -338,7 +342,7 @@ module DataMigrate
         format = schema_format_for(db_config)
         next unless db_config.schema_dump(format)
 
-        path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)
+        path = rails_schema_dump_path(db_config, format)
         return [db_config, path] if path
       end
       nil
@@ -573,6 +577,7 @@ module DataMigrate
       :data_database_config,
       :data_schema_dump,
       :validate_data_schema_path,
+      :protected_rails_schema_paths,
       :configured_schema_dump_path,
       :same_file?,
       :rails_schema_dump_path,

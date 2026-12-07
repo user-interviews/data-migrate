@@ -39,11 +39,11 @@ describe DataMigrate::DatabaseTasks do
     let(:database_names) { ["primary", "archive"] }
 
     around do |example|
-      original_variables = {}
+      variables = %w[SKIP_TEST_DATABASE DATABASE_URL VERSION SCOPE SCHEMA SCHEMA_FORMAT DATA_SCHEMA]
+      original_variables = ENV.to_h.slice(*variables)
       original_environment = ActiveRecord::Tasks::DatabaseTasks.env
       original_config = ActiveRecord::Base.connection_handler.retrieve_connection_pool("ActiveRecord::Base")&.db_config
-      original_variables = ENV.to_h.slice("SKIP_TEST_DATABASE", "DATABASE_URL", "VERSION", "SCOPE", "SCHEMA", "SCHEMA_FORMAT", "DATA_SCHEMA")
-      original_variables.each_key { |key| ENV.delete(key) }
+      variables.each { |key| ENV.delete(key) }
 
       Dir.mktmpdir("data-migrate-prepare") do |directory|
         @directory = directory
@@ -54,7 +54,7 @@ describe DataMigrate::DatabaseTasks do
       end
     ensure
       ActiveRecord::Tasks::DatabaseTasks.env = original_environment
-      original_variables.each { |key, value| ENV[key] = value }
+      variables.each { |key| ENV[key] = original_variables[key] }
     end
 
     before do
@@ -287,8 +287,6 @@ describe DataMigrate::DatabaseTasks do
           expect(connection.select_values("SELECT value FROM prepare_records")).to eq(["first"])
           expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
         end
-      ensure
-        ENV.delete("SCHEMA")
       end
 
       it "stops before schema load until the legacy history is verified and paired" do
@@ -352,8 +350,6 @@ describe DataMigrate::DatabaseTasks do
           expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
           expect(connection.select_values("SELECT value FROM prepare_records")).to be_empty
         end
-      ensure
-        ENV.delete("DATA_SCHEMA")
       end
 
       context "when the data database points elsewhere" do
@@ -405,8 +401,6 @@ describe DataMigrate::DatabaseTasks do
           DataMigrate.config.db_configuration = data_target
           ENV["SKIP_TEST_DATABASE"] = "1"
         end
-
-        after { ENV.delete("SKIP_TEST_DATABASE") }
 
         it "writes beside the named target's schema when the earlier alias disables dumping" do
           subject.prepare_all_with_data
@@ -482,8 +476,6 @@ describe DataMigrate::DatabaseTasks do
         subject.with_temporary_connection(archive_config) do |connection|
           expect(connection.table_exists?(:prepare_records)).to be(false)
         end
-      ensure
-        ENV.delete("DATA_SCHEMA")
       end
     end
 
@@ -507,6 +499,12 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
+      def drop_prepared_tables
+        ActiveRecord::Base.connection.drop_table(:prepare_records)
+        DataMigrate::RailsHelper.schema_migration.drop_table
+        DataMigrate::RailsHelper.data_schema_migration.drop_table
+      end
+
       it "writes the data dump when the primary is selected" do
         Rake::Task["db:migrate:with_data"].invoke
 
@@ -522,8 +520,6 @@ describe DataMigrate::DatabaseTasks do
 
         expect(File.read(File.join(snapshot_directory, "data_schema.rb"))).to include("2020_01_01_000003")
         expect(File.exist?(File.join(@directory, "data_schema.rb"))).to be(false)
-      ensure
-        ENV.delete("SCHEMA")
       end
 
       it "protects another environment's Rails dump when SCHEMA selects a different file" do
@@ -540,8 +536,6 @@ describe DataMigrate::DatabaseTasks do
 
         expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
         expect(File.read(schema_path)).to eq("original Rails dump")
-      ensure
-        ENV.delete("SCHEMA")
       end
 
       it "reserves the Rails dump path selected by SCHEMA_FORMAT" do
@@ -551,9 +545,6 @@ describe DataMigrate::DatabaseTasks do
 
         expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
         expect(File.exist?(ENV["DATA_SCHEMA"])).to be(false)
-      ensure
-        ENV.delete("SCHEMA_FORMAT")
-        ENV.delete("DATA_SCHEMA")
       end
 
       it "keeps an established custom pair current after a standalone data migration" do
@@ -584,15 +575,11 @@ describe DataMigrate::DatabaseTasks do
 
         expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000004")
         expect(File.read(File.join(snapshot_directory, "data_schema.rb"))).to include("2020_01_01_000004")
-        ActiveRecord::Base.connection.drop_table(:prepare_records)
-        DataMigrate::RailsHelper.schema_migration.drop_table
-        DataMigrate::RailsHelper.data_schema_migration.drop_table
+        drop_prepared_tables
 
         subject.prepare_all_with_data
 
         expect(ActiveRecord::Base.connection.select_values("SELECT value FROM prepare_records")).to be_empty
-      ensure
-        ENV.delete("VERSION")
       end
 
       it "keeps standalone history from a different in-memory database out of the primary pair" do
@@ -642,17 +629,12 @@ describe DataMigrate::DatabaseTasks do
 
         expect(File.read(paired_history_path)).to include("2020_01_01_000001")
         ActiveRecord::Tasks::DatabaseTasks.dump_schema(ActiveRecord::Base.connection_db_config, :ruby)
-        ActiveRecord::Base.connection.drop_table(:prepare_records)
-        DataMigrate::RailsHelper.schema_migration.drop_table
-        DataMigrate::RailsHelper.data_schema_migration.drop_table
+        drop_prepared_tables
 
         Rake::Task["db:prepare:with_data"].invoke
 
         expect(ActiveRecord::Base.connection.select_values("SELECT stage FROM prepare_records")).to eq(["finished"])
         expect(File.read(paired_history_path)).to include("2020_01_01_000003")
-      ensure
-        ENV.delete("SCHEMA")
-        ENV.delete("SKIP_TEST_DATABASE")
       end
 
       context "with a Rails environment alias as the override" do
@@ -678,8 +660,6 @@ describe DataMigrate::DatabaseTasks do
             expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
             expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
           end
-        ensure
-          ENV.delete("VERSION")
         end
       end
 
@@ -808,8 +788,6 @@ describe DataMigrate::DatabaseTasks do
         expect(ActiveRecord::Base.connection_pool).to equal(pool)
         expect(ActiveRecord::Base.connection.select_values("SELECT value FROM prepare_records")).to eq(["first"])
         expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000001")
-      ensure
-        ENV.delete("VERSION")
       end
 
       it "rejects duplicate data migration versions before forwarding a schema migration" do
@@ -927,8 +905,6 @@ describe DataMigrate::DatabaseTasks do
       expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
       expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
       expect(ActiveRecord::Base.connection.column_exists?(:prepare_records, :stage)).to be(false)
-    ensure
-      ENV.delete("VERSION")
     end
 
     it "records each database's environment when preparing test from a development process" do
@@ -972,8 +948,6 @@ describe DataMigrate::DatabaseTasks do
 
         expect_prepared("development")
         expect(ActiveRecord::Tasks::DatabaseTasks).not_to have_received(:dump_schema).with(have_attributes(env_name: "test"), anything)
-      ensure
-        ENV.delete(variable)
       end
     end
 
