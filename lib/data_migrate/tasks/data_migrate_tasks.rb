@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "fileutils"
+
 module DataMigrate
   module Tasks
     module DataMigrateTasks
@@ -9,13 +11,18 @@ module DataMigrate
         @migrations_paths ||= Array.wrap(DataMigrate.config.data_migrations_path)
       end
 
-      def dump
+      def dump(filename: nil)
         if dump_schema_after_migration?
-          filename = DataMigrate::DatabaseTasks.schema_file
-          ActiveRecord::Base.establish_connection(DataMigrate.config.db_configuration) if DataMigrate.config.db_configuration
+          unless filename
+            filename = DataMigrate::DatabaseTasks.schema_file
+            ActiveRecord::Base.establish_connection(DataMigrate.config.db_configuration) if DataMigrate.config.db_configuration
+            paired_filename = DataMigrate::DatabaseTasks.existing_paired_data_schema
+          end
+
           File.open(filename, "w:utf-8") do |file|
             DataMigrate::SchemaDumper.dump(ActiveRecord::Base.connection, file)
           end
+          FileUtils.cp(filename, paired_filename) if paired_filename
         end
       end
 
@@ -45,9 +52,7 @@ module DataMigrate
       end
 
       def status_with_schema
-        db_list_data = ActiveRecord::Base.connection.select_values(
-          "SELECT version FROM #{DataMigrate::RailsHelper.data_schema_migration.table_name}"
-        )
+        db_list_data = DataMigrate::DatabaseTasks.data_migration_versions
         db_list_schema = DataMigrate::RailsHelper.schema_migration_versions
         file_list = []
 

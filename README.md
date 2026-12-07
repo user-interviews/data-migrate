@@ -108,9 +108,15 @@ With 'up' and 'down', you can specify the option 'BOTH', which defaults to false
 
 When using `rake db:migrate:with_data` migrations will be run in ascending order by their version. For example, if you have a data migration with version 20230410000000 and a schema migration with version 20230415000000, expect the data migration to run first.
 
-`db:prepare:with_data` follows Rails' database selection, which may include test databases during a development run. After all selected migrations succeed, only the invoking environment writes dumps. By default, each selected environment runs data migrations on its primary database. With `db_configuration` set, data migrations run only for the invoking environment, on the configured database.
+`db:prepare:with_data` follows Rails' schema database selection, which may include test databases during a development run. After all selected migrations succeed, only the invoking environment writes dumps. By default, each selected environment runs data migrations on its primary database if Rails tasks are enabled for it. Rails resolves an explicit `db_configuration` in the invoking environment, including symbols such as `:production`. An explicit data target can use `database_tasks: false` to exclude it from Rails schema tasks. An implicitly prepared environment uses its own eligible database only if its name matches the symbol. A connection hash or URL applies only to the invoking environment.
 
-`rake db:migrate:status:with_data` provides an additional column to indicate which type of migration.
+Combined rollback, forward, and versioned migrations use the selected data database for data migrations and the Rails connection for schema migrations. Combined migration tasks write data migration history to `DATA_SCHEMA` if set, or to `data_schema.rb` beside the selected database's Rails schema dump. When the data database has no matching Rails schema dump path, these tasks default to `db/data_schema.rb`. Preparation restores history from `DATA_SCHEMA` if set, or from `data_schema.rb` beside the Rails schema being restored.
+
+If the data history and a Rails schema dump would use the same file, set `DATA_SCHEMA` to a distinct path. Standalone data tasks still write `db/data_schema.rb` and refresh an existing custom dump pair for the same database under the configured default paths.
+
+When upgrading a custom schema dump for an explicit data target, verify that the old `db/data_schema.rb` belongs to that schema snapshot. Copy the verified file beside the schema dump, or set `DATA_SCHEMA` to the verified file. With neither `SCHEMA` nor `DATA_SCHEMA` set, fresh preparation stops before loading the custom schema if it finds a legacy root dump and the adjacent history is missing. If there is no history to restore, data migrations remain pending.
+
+`rake db:migrate:status:with_data` labels each migration as schema or data. It reads schema history from the Rails connection and data history from the selected data database.
 
 ### Configuration
 

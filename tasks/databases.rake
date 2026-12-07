@@ -7,14 +7,12 @@ namespace :db do
     desc "Migrate the database data and schema (options: VERSION=x, VERBOSE=false)."
     task :with_data => :load_config do
       DataMigrate::DatabaseTasks.migrate_with_data
-      Rake::Task["db:_dump"].invoke
-      Rake::Task["data:dump"].invoke if DataMigrate::DatabaseTasks.data_database_selected?
+      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
     end
 
     namespace :redo do
       desc 'Rollbacks the database one migration and re migrate up (options: STEP=x, VERSION=x).'
       task :with_data => :environment do
-        DataMigrate::DataMigrator.create_data_schema_table
         if ENV["VERSION"]
           Rake::Task["db:migrate:down:with_data"].invoke
           Rake::Task["db:migrate:up:with_data"].invoke
@@ -30,7 +28,6 @@ namespace :db do
       task :with_data => :environment do
         version = ENV["VERSION"] ? ENV["VERSION"].to_i : nil
         raise "VERSION is required" unless version
-        DataMigrate::DataMigrator.create_data_schema_table
         run_both = ENV["BOTH"] == "true"
         migrations = DataMigrate::DatabaseTasks.pending_migrations.keep_if{|m| m[:version] == version}
 
@@ -42,8 +39,7 @@ namespace :db do
           DataMigrate::DatabaseTasks.run_migration(migration, :up)
         end
 
-        Rake::Task["db:_dump"].invoke
-        Rake::Task["data:dump"].invoke
+        DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
       end
     end
 
@@ -52,7 +48,6 @@ namespace :db do
       task :with_data => :environment do
         version = ENV["VERSION"] ? ENV["VERSION"].to_i : nil
         raise "VERSION is required" unless version
-        DataMigrate::DataMigrator.create_data_schema_table
         run_both = ENV["BOTH"] == "true"
         migrations = DataMigrate::DatabaseTasks.past_migrations.keep_if{|m| m[:version] == version}
 
@@ -64,8 +59,7 @@ namespace :db do
           DataMigrate::DatabaseTasks.run_migration(migration, :down)
         end
 
-        Rake::Task["db:_dump"].invoke
-        Rake::Task["data:dump"].invoke
+        DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
       end
     end
 
@@ -81,33 +75,29 @@ namespace :db do
     desc 'Rolls the schema back to the previous version (specify steps w/ STEP=n).'
     task :with_data => :environment do
       step = ENV['STEP'] ? ENV['STEP'].to_i : 1
-      DataMigrate::DataMigrator.create_data_schema_table
       DataMigrate::DatabaseTasks.past_migrations[0..(step - 1)].each do | past_migration |
         DataMigrate::DatabaseTasks.run_migration(past_migration, :down)
       end
 
-      Rake::Task["db:_dump"].invoke
-      Rake::Task["data:dump"].invoke
+      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
     end
   end
 
   namespace :forward do
     desc 'Pushes the schema to the next version (specify steps w/ STEP=n).'
     task :with_data => :environment do
-      DataMigrate::DataMigrator.create_data_schema_table
       step = ENV['STEP'] ? ENV['STEP'].to_i : 1
       DataMigrate::DatabaseTasks.forward(step)
-      Rake::Task["db:_dump"].invoke
-      Rake::Task["data:dump"].invoke
+      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
     end
   end
 
   namespace :version do
     desc "Retrieves the current schema version numbers for data and schema migrations"
     task :with_data => :environment do
-      DataMigrate::DataMigrator.create_data_schema_table
       puts "Current Schema version: #{ActiveRecord::Migrator.current_version}"
-      puts "Current Data version: #{DataMigrate::DataMigrator.current_version}"
+      version = DataMigrate::DatabaseTasks.data_migration_versions.map(&:to_i).max || 0
+      puts "Current Data version: #{version}"
     end
   end
 

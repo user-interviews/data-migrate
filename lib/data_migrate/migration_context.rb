@@ -31,8 +31,8 @@ module DataMigrate
       end
     end
 
-    def run(direction, target_version)
-      within_configured_connection do
+    def run(direction, target_version, db_config: nil)
+      within_configured_connection(db_config) do
         data_migrator = DataMigrate::RailsHelper.data_migrator(direction, migrations, DataMigrate::RailsHelper.schema_migration, DataMigrate::RailsHelper.internal_metadata, target_version)
         data_migrator.run
       end
@@ -68,11 +68,15 @@ module DataMigrate
 
     private
 
-    def within_configured_connection(&block)
-      raw_config = DataMigrate.config.db_configuration
-      return yield unless raw_config
+    def within_configured_connection(db_config = nil, &block)
+      return yield if db_config && db_config == ActiveRecord::Base.connection_db_config
 
-      db_config = ActiveRecord::Base.configurations.resolve(raw_config)
+      unless db_config
+        raw_config = DataMigrate.config.db_configuration
+        return yield unless raw_config
+
+        db_config = ActiveRecord::Base.configurations.resolve(raw_config)
+      end
       DataMigrate::DatabaseTasks.with_temporary_connection(db_config, &block)
     end
 

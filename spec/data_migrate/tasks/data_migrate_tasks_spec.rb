@@ -109,6 +109,8 @@ describe DataMigrate::Tasks::DataMigrateTasks do
     before do
       allow(Rails).to receive(:root) { "." }
       allow(Rails).to receive(:application) { OpenStruct.new(config: OpenStruct.new(paths: { "db/migrate" => ["spec/db/migrate"] })) }
+      configurations = ActiveRecord::DatabaseConfigurations.new([ActiveRecord::Base.connection_db_config])
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
 
       DataMigrate::Tasks::DataMigrateTasks.migrate
     end
@@ -124,6 +126,14 @@ describe DataMigrate::Tasks::DataMigrateTasks do
         DataMigrate::Tasks::DataMigrateTasks.status_with_schema
       }.to output(match(/up      data   20091231235959  Some name/)
         .and match(/down    schema  20131111111111  Late migration/)).to_stdout
+    end
+
+    it "shows data migrations as pending when the tracking table is missing" do
+      DataMigrate::RailsHelper.data_schema_migration.drop_table
+
+      expect { DataMigrate::Tasks::DataMigrateTasks.status_with_schema }
+        .to output(/down\s+data\s+20091231235959\s+Some name/).to_stdout
+      expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
     end
 
     context "with migrations in subdirectories" do
