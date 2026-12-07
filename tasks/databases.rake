@@ -3,11 +3,14 @@
 require 'data_migrate/tasks/data_migrate_tasks'
 
 namespace :db do
+  database_tasks = DataMigrate::DatabaseTasks
+
   namespace :migrate do
     desc "Migrate the database data and schema (options: VERSION=x, VERBOSE=false)."
     task :with_data => :load_config do
-      DataMigrate::DatabaseTasks.migrate_with_data
-      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
+      data_target = database_tasks.data_database_config
+      database_tasks.migrate_with_data(data_db_config: data_target)
+      database_tasks.dump_schema_with_data(data_db_config: data_target) { Rake::Task["db:_dump"].invoke }
     end
 
     namespace :redo do
@@ -29,17 +32,20 @@ namespace :db do
         version = ENV["VERSION"] ? ENV["VERSION"].to_i : nil
         raise "VERSION is required" unless version
         run_both = ENV["BOTH"] == "true"
-        migrations = DataMigrate::DatabaseTasks.pending_migrations.keep_if{|m| m[:version] == version}
+        data_target = database_tasks.data_database_config
+        migrations = database_tasks.pending_migrations(data_db_config: data_target).select do |migration|
+          migration[:version] == version
+        end
 
         unless run_both || migrations.size < 2
           migrations = migrations.slice(0,1)
         end
 
         migrations.each do |migration|
-          DataMigrate::DatabaseTasks.run_migration(migration, :up)
+          database_tasks.run_migration(migration, :up, data_db_config: data_target)
         end
 
-        DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
+        database_tasks.dump_schema_with_data(data_db_config: data_target) { Rake::Task["db:_dump"].invoke }
       end
     end
 
@@ -49,17 +55,20 @@ namespace :db do
         version = ENV["VERSION"] ? ENV["VERSION"].to_i : nil
         raise "VERSION is required" unless version
         run_both = ENV["BOTH"] == "true"
-        migrations = DataMigrate::DatabaseTasks.past_migrations.keep_if{|m| m[:version] == version}
+        data_target = database_tasks.data_database_config
+        migrations = database_tasks.past_migrations(data_db_config: data_target).select do |migration|
+          migration[:version] == version
+        end
 
         unless run_both || migrations.size < 2
           migrations = migrations.slice(0,1)
         end
 
         migrations.each do |migration|
-          DataMigrate::DatabaseTasks.run_migration(migration, :down)
+          database_tasks.run_migration(migration, :down, data_db_config: data_target)
         end
 
-        DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
+        database_tasks.dump_schema_with_data(data_db_config: data_target) { Rake::Task["db:_dump"].invoke }
       end
     end
 
@@ -75,11 +84,12 @@ namespace :db do
     desc 'Rolls the schema back to the previous version (specify steps w/ STEP=n).'
     task :with_data => :environment do
       step = ENV['STEP'] ? ENV['STEP'].to_i : 1
-      DataMigrate::DatabaseTasks.past_migrations[0..(step - 1)].each do | past_migration |
-        DataMigrate::DatabaseTasks.run_migration(past_migration, :down)
+      data_target = database_tasks.data_database_config
+      database_tasks.past_migrations(data_db_config: data_target)[0..(step - 1)].each do |past_migration|
+        database_tasks.run_migration(past_migration, :down, data_db_config: data_target)
       end
 
-      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
+      database_tasks.dump_schema_with_data(data_db_config: data_target) { Rake::Task["db:_dump"].invoke }
     end
   end
 
@@ -87,8 +97,9 @@ namespace :db do
     desc 'Pushes the schema to the next version (specify steps w/ STEP=n).'
     task :with_data => :environment do
       step = ENV['STEP'] ? ENV['STEP'].to_i : 1
-      DataMigrate::DatabaseTasks.forward(step)
-      DataMigrate::DatabaseTasks.dump_schema_with_data { Rake::Task["db:_dump"].invoke }
+      data_target = database_tasks.data_database_config
+      database_tasks.forward(step, data_db_config: data_target)
+      database_tasks.dump_schema_with_data(data_db_config: data_target) { Rake::Task["db:_dump"].invoke }
     end
   end
 

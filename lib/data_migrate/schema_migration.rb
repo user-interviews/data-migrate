@@ -5,12 +5,14 @@ module DataMigrate
   # to allow data/schema combiation tasks
   class SchemaMigration
     def self.pending_schema_migrations
-      all_migrations = DataMigrate::MigrationContext.new(migrations_paths).migrations
-      sort_migrations(
-        ActiveRecord::Migrator.new(:up, all_migrations, DataMigrate::RailsHelper.schema_migration, DataMigrate::RailsHelper.internal_metadata).
-        pending_migrations.
-        map {|m| { version: m.version, kind: :schema }}
-      )
+      context = ActiveRecord::MigrationContext.new(migrations_paths, DataMigrate::RailsHelper.schema_migration)
+      migrations = context.migrations
+      DataMigrate::RailsHelper.validate_migrations(migrations)
+      versions = context.get_all_versions.to_set
+
+      sort_migrations(migrations.reject { |migration| versions.include?(migration.version) }.map do |migration|
+        { version: migration.version, kind: :schema }
+      end)
     end
 
     def self.run(direction, migration_paths, version)

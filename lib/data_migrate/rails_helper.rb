@@ -80,6 +80,15 @@ module DataMigrate
           DataMigrate::DataMigrator.new(direction, migrations, schema_migration, target_version)
         end
       end
+
+      def validate_migrations(migrations)
+        # ActiveRecord::Migrator also creates metadata tables when constructed.
+        duplicate_name, = migrations.group_by(&:name).find { |_, group| group.size > 1 }
+        raise ActiveRecord::DuplicateMigrationNameError, duplicate_name if duplicate_name
+
+        duplicate_version, = migrations.group_by(&:version).find { |_, group| group.size > 1 }
+        raise ActiveRecord::DuplicateMigrationVersionError, duplicate_version if duplicate_version
+      end
     end
   end
 end
