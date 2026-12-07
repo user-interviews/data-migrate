@@ -192,11 +192,16 @@ module DataMigrate
     end
 
     def self.with_data_pool(db_config, &block)
+      original_db_config = migration_class.connection_db_config
       # Rails 7.0 reconnects even when handed the active configuration.
-      if same_database_config?(migration_class.connection_db_config, db_config)
+      if same_database_config?(original_db_config, db_config)
         yield migration_class.connection_pool
       else
         with_temporary_pool(db_config, &block)
+      end
+    ensure
+      if original_db_config && migration_class.connection_db_config != original_db_config
+        migration_class.establish_connection(original_db_config)
       end
     end
 
@@ -205,13 +210,13 @@ module DataMigrate
         pool.with_connection do
           DataMigrate::DataMigrator.create_data_schema_table
           DataMigrate::DataMigrator.run(direction, data_migrations_path, version, db_config: pool.db_config)
-          record_migration_environment(db_config)
+          record_migration_environment(db_config) if direction == :up
         end
       end
     end
 
     def self.record_migration_environment(db_config)
-      # Before Rails 7.0.5, migrations record the process environment instead of the database's.
+      # Before Rails 7.0.5, up migrations record the process environment instead of the database's.
       if ActiveRecord.gem_version < Gem::Version.new("7.0.5")
         DataMigrate::RailsHelper.internal_metadata[:environment] = db_config.env_name
       end
@@ -261,6 +266,7 @@ module DataMigrate
 
     def self.dump_schema_with_data(db_configs = nil, data_db_config: data_database_config)
       original_db_config = migration_class.connection_db_config
+      # Reject an invalid destination before yielding to migrations or the Rails dump.
       if dump_schema_after_migration? && data_db_config
         environment = ActiveRecord::Tasks::DatabaseTasks.env
         db_configs ||= ActiveRecord::Base.configurations.configs_for(env_name: environment)
@@ -410,25 +416,25 @@ module DataMigrate
         configs_by_environment = { invoking_environment => [] }.merge(configs_by_environment)
       end
       data_targets = configs_by_environment.keys.to_h { |environment| [environment, data_database_config(environment)] }
+      invoking_db_configs = configs_by_environment.fetch(invoking_environment, [])
 
       seed = false
-      configs_by_environment.each do |environment, configs|
-        data_target = data_targets.fetch(environment)
-        snapshot = schema_snapshot_for(configs, data_target)
-        configurations_in_restore_order(configs, snapshot).each do |db_config|
-          initialized = initialize_database_with_schema(db_config, data_db_config: data_target)
-          seed ||= seeds_for_initialized_database?(configs, db_config) if initialized
+      dump_schema_with_data(invoking_db_configs, data_db_config: data_targets[invoking_environment]) do
+        configs_by_environment.each do |environment, configs|
+          data_target = data_targets.fetch(environment)
+          snapshot = schema_snapshot_for(configs, data_target)
+          configurations_in_restore_order(configs, snapshot).each do |db_config|
+            initialized = initialize_database_with_schema(db_config, data_db_config: data_target)
+            seed ||= seeds_for_initialized_database?(configs, db_config) if initialized
+          end
         end
-      end
 
-      data_targets.each do |environment, data_target|
-        migrate_with_data(environment: environment, data_db_config: data_target)
-      end
+        data_targets.each do |environment, data_target|
+          migrate_with_data(environment: environment, data_db_config: data_target)
+        end
 
-      # Development and test commonly share dump paths; publish only the invoking environment.
-      if dump_schema_after_migration?
-        invoking_db_configs = configs_by_environment.fetch(invoking_environment, [])
-        dump_schema_with_data(invoking_db_configs, data_db_config: data_targets[invoking_environment]) do
+        # Development and test commonly share dump paths; publish only the invoking environment.
+        if dump_schema_after_migration?
           invoking_db_configs.each do |db_config|
             with_temporary_pool(db_config) do
               ActiveRecord::Tasks::DatabaseTasks.dump_schema(

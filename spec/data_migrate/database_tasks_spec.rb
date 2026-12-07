@@ -638,6 +638,25 @@ describe DataMigrate::DatabaseTasks do
         expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
       end
 
+      it "restores the entry connection when a data migration switches it and raises" do
+        entry_config = ActiveRecord::Base.connection_db_config
+        File.write(File.join(subject.data_migrations_path.first, "20200101000004_prepare_switch_connection.rb"), <<~RUBY)
+          class PrepareSwitchConnection < ActiveRecord::Migration[6.1]
+            disable_ddl_transaction!
+
+            def up
+              ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+              raise "data migration switched connections"
+            end
+          end
+        RUBY
+
+        expect { subject.migrate_with_data }.to raise_error(/data migration switched connections/)
+
+        expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
+        expect(ActiveRecord::Base.connection.table_exists?(:prepare_records)).to be(true)
+      end
+
       it "writes the data dump beside the schema path selected by Rails" do
         snapshot_directory = File.join(@directory, "snapshots")
         Dir.mkdir(snapshot_directory)
@@ -791,6 +810,41 @@ describe DataMigrate::DatabaseTasks do
           File.delete(File.join(@directory, "migrate", "20200101000003_prepare_stage.rb"))
         end
 
+        %w[db:migrate:with_data db:prepare:with_data].each do |task_name|
+          it "rejects ambiguous history before #{task_name} runs migrations" do
+            expect { Rake::Task[task_name].invoke }.to raise_error(/DATA_SCHEMA.*another database snapshot/)
+
+            expect_unmigrated("development")
+            subject.with_temporary_connection(archive_config) do |connection|
+              expect(connection.select_values("SELECT value FROM prepare_records")).to be_empty
+              expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+            end
+          end
+        end
+
+        it "rejects ambiguous history before rollback so a retry reverts only one data migration" do
+          history = File.join(@directory, "archive_data_schema.rb")
+          ENV["DATA_SCHEMA"] = history
+          Rake::Task["db:migrate:with_data"].invoke
+          ENV.delete("DATA_SCHEMA")
+          rollback = Rake::Task["db:rollback:with_data"]
+
+          expect { rollback.invoke }.to raise_error(/DATA_SCHEMA.*another database snapshot/)
+          subject.with_temporary_connection(archive_config) do |connection|
+            expect(connection.select_value("SELECT stage FROM prepare_records")).to eq("finished")
+            expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to eq(schema_versions)
+          end
+
+          ENV["DATA_SCHEMA"] = history
+          rollback.reenable
+          rollback.invoke
+
+          subject.with_temporary_connection(archive_config) do |connection|
+            expect(connection.select_value("SELECT stage FROM prepare_records")).to be_nil
+            expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
+          end
+        end
+
         it "migrates the explicit data target without running its Rails schema migrations" do
           ENV["DATA_SCHEMA"] = File.join(@directory, "archive_data_schema.rb")
           legacy_history = File.join(@directory, "data_schema.rb")
@@ -913,6 +967,17 @@ describe DataMigrate::DatabaseTasks do
           expect(connection.select_value("SELECT stage FROM prepare_records")).to eq("finished")
         end
         expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+      end
+
+      it "preserves the stored Rails environment on data rollback with the early Rails 7.0 workaround enabled" do
+        Rake::Task["db:migrate:with_data"].invoke
+        DataMigrate::RailsHelper.internal_metadata[:environment] = "restored"
+        allow(ActiveRecord).to receive(:gem_version).and_return(Gem::Version.new("7.0.4.3"))
+
+        Rake::Task["db:rollback:with_data"].invoke
+
+        expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to eq([schema_versions.first])
+        expect(DataMigrate::RailsHelper.internal_metadata[:environment]).to eq("restored")
       end
     end
 
