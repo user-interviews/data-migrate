@@ -54,7 +54,7 @@ module DataMigrate
     end
 
     def db_configs_with_versions(environment = ActiveRecord::Tasks::DatabaseTasks.env)
-      db_configs_with_versions = Hash.new { |h, k| h[k] = [] }
+      migrations_by_version = Hash.new { |versions, version| versions[version] = [] }
 
       if db_config = data_database_config(environment)
         with_temporary_pool(db_config) do
@@ -65,12 +65,12 @@ module DataMigrate
           versions_to_run.each do |version|
             next if target_version && target_version != version
 
-            db_configs_with_versions[version] << DatabaseConfigurationWrapper.new(db_config)
+            migrations_by_version[version] << DatabaseConfigurationWrapper.new(db_config)
           end
         end
       end
 
-      db_configs_with_versions
+      migrations_by_version
     end
 
     def schema_file(_format = nil)
@@ -183,7 +183,7 @@ module DataMigrate
 
     def self.data_database_config(environment)
       if configuration = DataMigrate.config.db_configuration
-        # The explicit connection belongs to the invocation, even when prepare also visits test.
+        # A single configured data database has no separate target for implicit test preparation.
         return unless environment == ActiveRecord::Tasks::DatabaseTasks.env
 
         return ActiveRecord::Base.configurations.resolve(configuration)
@@ -195,31 +195,31 @@ module DataMigrate
     def self.migrate_with_data(environment: ActiveRecord::Tasks::DatabaseTasks.env)
       ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
 
-      schema_mapped_versions = Hash.new { |h, k| h[k] = [] }
+      schema_migrations_by_version = Hash.new { |versions, version| versions[version] = [] }
       with_temporary_pool_for_each(env: environment) do |pool|
         # Migration contexts moved from connections to pools in Rails 7.2.
         context = pool.respond_to?(:migration_context) ? pool.migration_context : pool.connection.migration_context
-        versions_to_run = context.migrations.map(&:version) - context.get_all_versions
+        versions_to_run = context.pending_migration_versions
         target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
         versions_to_run.each do |version|
           next if target_version && target_version != version
 
-          schema_mapped_versions[version] << pool.db_config
+          schema_migrations_by_version[version] << pool.db_config
         end
       end
 
-      data_mapped_versions = DataMigrate::DatabaseTasks.db_configs_with_versions(environment)
+      data_migrations_by_version = DataMigrate::DatabaseTasks.db_configs_with_versions(environment)
 
-      mapped_versions = schema_mapped_versions.merge(data_mapped_versions) do |_key, schema_db_configs, data_db_configs|
+      migrations_by_version = schema_migrations_by_version.merge(data_migrations_by_version) do |_version, schema_db_configs, data_db_configs|
+        # A data migration may depend on schema changes at the same version.
         schema_db_configs + data_db_configs
       end
 
-      mapped_versions.sort.each do |version, db_configs|
+      migrations_by_version.sort.each do |version, db_configs|
         db_configs.each do |db_config|
-          if is_data_migration = db_config.is_a?(DataMigrate::DatabaseConfigurationWrapper)
-            db_config = db_config.db_config
-          end
+          is_data_migration = db_config.is_a?(DataMigrate::DatabaseConfigurationWrapper)
+          db_config = db_config.db_config if is_data_migration
 
           DataMigrate::DatabaseTasks.with_temporary_connection(db_config) do
             if is_data_migration
@@ -241,7 +241,12 @@ module DataMigrate
       original_db_config = migration_class.connection_db_config
       db_configs = []
       each_current_configuration(env) { |db_config| db_configs << db_config }
-      seed = initialize_missing_databases_with_data_schema(db_configs)
+
+      seed = false
+      db_configs.each do |db_config|
+        initialized = initialize_database_with_schema(db_config)
+        seed = true if initialized && seeds?(db_config)
+      end
 
       db_configs.map(&:env_name).uniq.each do |environment|
         migrate_with_data(environment: environment)
@@ -275,19 +280,7 @@ module DataMigrate
       migration_class.establish_connection(original_db_config) if original_db_config
     end
 
-    def self.initialize_missing_databases_with_data_schema(db_configs)
-      seed = false
-
-      db_configs.each do |db_config|
-        seed = initialize_database_with_schema(db_config) || seed
-      end
-
-      seed
-    end
-
     def self.initialize_database_with_schema(db_config)
-      seeded_database = false
-
       with_temporary_pool(db_config) do
         begin
           database_initialized = database_initialized?
@@ -296,19 +289,18 @@ module DataMigrate
           retry
         end
 
-        next if database_initialized
+        next false if database_initialized
 
         load_schema_for(db_config)
-        seeded_database = seeds?(db_config)
+        true
       end
-
-      seeded_database
     end
 
     # Match Rails db:prepare behavior: a provisioned-but-empty database still
     # needs the schema restored before migrations run.
     def self.database_initialized?
       if ActiveRecord::Tasks::DatabaseTasks.respond_to?(:migration_connection_pool)
+        # Avoid a nested checkout immediately after creating the database.
         ActiveRecord::Tasks::DatabaseTasks.migration_connection_pool.schema_migration.table_exists?
       else
         DataMigrate::RailsHelper.schema_migration.table_exists?
@@ -329,15 +321,40 @@ module DataMigrate
       )
 
       data_db_config = data_database_config(db_config.env_name)
-      # A data database override can omit Rails options without changing the database it connects to.
-      rails_options = [:pool, :migrations_paths]
-      return unless data_db_config&.configuration_hash&.except(*rails_options) == db_config.configuration_hash.except(*rails_options)
+      return unless data_db_config
+      return unless schema_restore_connection_options(data_db_config) == schema_restore_connection_options(db_config)
 
-      data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
+      data_schema_path = ENV.fetch("DATA_SCHEMA") do
+        adjacent_path = File.join(File.dirname(schema_path), schema_file_type)
+        # data:dump writes to db_dir even when the configured database's Rails dump is elsewhere.
+        # An explicit schema snapshot may have a different data migration history.
+        if DataMigrate.config.db_configuration && !ENV["SCHEMA"] && !File.exist?(adjacent_path)
+          schema_file
+        else
+          adjacent_path
+        end
+      end
       return unless File.exist?(data_schema_path)
 
       # The data schema is Ruby even when the Rails schema is SQL.
       load(data_schema_path)
+    end
+
+    def self.schema_restore_connection_options(db_config)
+      # Pool and schema task options can differ even when both configurations target the same database.
+      options = db_config.configuration_hash.except(
+        :pool, :min_connections, :max_connections, :checkout_timeout, :idle_timeout, :reaping_frequency,
+        :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds
+      )
+      return options unless db_config.adapter == "sqlite3"
+
+      options.delete(:timeout)
+      database = db_config.database.to_s
+      if defined?(Rails.root) && !database.empty? && database != ":memory:" && !database.start_with?("file:")
+        # Match Rails' expansion of ordinary SQLite filenames.
+        options[:database] = File.expand_path(database, Rails.root)
+      end
+      options
     end
 
     def self.seeds?(db_config)
@@ -353,10 +370,10 @@ module DataMigrate
     end
 
     private_class_method :data_database_config,
-      :initialize_missing_databases_with_data_schema,
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,
+      :schema_restore_connection_options,
       :seeds?,
       :schema_format_for
 

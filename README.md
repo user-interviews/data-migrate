@@ -95,7 +95,7 @@ You can generate a data migration as you would a schema migration:
     rake db:migrate:status:with_data               # Display status of data and schema migrations
     rake db:migrate:up:with_data                   # Runs the "up" for a given migration VERSION
     rake db:migrate:with_data                      # Migrate the database data and schema (options: VERSION=x, VERBOSE=false)
-    rake db:prepare:with_data                      # Runs setup if database does not exist, or runs data and schema migrations if it does
+    rake db:prepare:with_data                      # Prepare databases and run pending schema and data migrations
     rake db:rollback:with_data                     # Rolls the schema back to the previous version (specify steps w/ STEP=n)
     rake db:schema:load:with_data                  # Load both schema.rb and data_schema.rb file into the database
     rake db:structure:load:with_data               # Load both structure.sql and data_schema.rb file into the database
@@ -107,6 +107,8 @@ Tasks work as they would with the 'vanilla' db version. The 'with_data' addition
 With 'up' and 'down', you can specify the option 'BOTH', which defaults to false. Using true, will migrate both the data and schema (in the desired direction) if they both match the version provided. Again, going up, schema is given precedence. Down its data.
 
 When using `rake db:migrate:with_data` migrations will be run in ascending order by their version. For example, if you have a data migration with version 20230410000000 and a schema migration with version 20230415000000, expect the data migration to run first.
+
+`db:prepare:with_data` follows Rails' database selection, which may include test databases during a development run. After all selected migrations succeed, only the invoking environment writes dumps. By default, each selected environment runs data migrations on its primary database. With `db_configuration` set, data migrations run only for the invoking environment, on the configured database.
 
 `rake db:migrate:status:with_data` provides an additional column to indicate which type of migration.
 
