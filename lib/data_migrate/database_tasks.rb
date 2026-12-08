@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "data_migrate/config"
+require "data_migrate/schema_paths"
 
 module DataMigrate
   ##
@@ -8,6 +9,8 @@ module DataMigrate
   module DatabaseTasks
     extend ActiveRecord::Tasks::DatabaseTasks
     extend self
+
+    DEFAULT_DATA_SCHEMA_FILENAME = "data_schema.rb"
 
     if respond_to?(:register_task)
       register_task(/mysql/,        "ActiveRecord::Tasks::MySQLDatabaseTasks")
@@ -70,11 +73,11 @@ module DataMigrate
     end
 
     def schema_file(_format = nil)
-      File.join(db_dir, "data_schema.rb")
+      File.join(db_dir, DEFAULT_DATA_SCHEMA_FILENAME)
     end
 
     def schema_file_type(_format = nil)
-      "data_schema.rb"
+      DEFAULT_DATA_SCHEMA_FILENAME
     end
 
     def check_schema_file(filename)
@@ -125,11 +128,12 @@ module DataMigrate
       format ||= schema_format
       return ENV["DATA_SCHEMA"] if ENV["DATA_SCHEMA"]
 
+      # TODO(pre-extraction): Resolve combined loads against the data target and path used by dumps.
       # The default data schema path belongs to the primary database.
       return unless db_config.primary?
 
       schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)
-      data_schema_path(schema_path) if schema_path
+      SchemaPaths.history_path(schema_path, filename: schema_file_type) if schema_path
     end
 
     # Override this method from `ActiveRecord::Tasks::DatabaseTasks`
@@ -140,7 +144,8 @@ module DataMigrate
         env_name: ActiveRecord::Tasks::DatabaseTasks.env,
         name: "primary"
       )
-      super(ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(primary_db_config, schema_format_for(primary_db_config)))
+      # TODO(pre-extraction): Skip the checksum when the Rails dump is disabled or missing.
+      super(SchemaPaths.rails_schema_dump_path(primary_db_config))
     end
 
     def forward(step = 1, data_db_config: data_database_config)
@@ -262,34 +267,26 @@ module DataMigrate
         return
       end
 
-      db_config = primary_database_config(environment)
+      db_config = SchemaPaths.primary_database_config(environment)
       db_config if db_config&.database_tasks?
     end
 
-    def self.primary_database_config(environment)
-      configurations = ActiveRecord::Base.configurations
-      # An excluded primary still owns the primary's snapshot path.
-      configurations.configs_for(env_name: environment, name: "primary", include_hidden: true) ||
-        configurations.configs_for(env_name: environment).find(&:primary?)
-    end
-
-    def self.dump_schema_with_data(db_configs = nil, data_db_config: data_database_config)
+    def self.dump_schema_with_data(db_configs = nil, data_db_config: data_database_config, format: ENV["SCHEMA_FORMAT"]&.to_sym)
       original_db_config = migration_class.connection_db_config
       # Reject an invalid destination before yielding to migrations or the Rails dump.
-      if dump_schema_after_migration? && data_db_config
-        environment = ActiveRecord::Tasks::DatabaseTasks.env
-        db_configs ||= ActiveRecord::Base.configurations.configs_for(env_name: environment)
-        schema_config, schema_path = schema_snapshot_for(db_configs, data_db_config)
-        filename = data_schema_path(schema_path)
-        check_data_schema_owner(filename, schema_config || data_db_config, environment)
-        validate_data_schema_path(filename)
+      if dump_schema_after_migration?
+        db_configs ||= ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env)
+        SchemaPaths.validate_dump_paths!(db_configs, format: format)
+        if data_db_config
+          filename = SchemaPaths.dump_path(data_db_config, db_configs: db_configs, format: format, filename: schema_file_type) { schema_file }
+        end
       end
 
       yield
       return unless filename
 
       # A Rails dump can make a previously dangling symlink resolve to its file.
-      validate_data_schema_path(filename)
+      SchemaPaths.validate_no_schema_collision!(filename)
       FileUtils.mkdir_p(File.dirname(filename))
       with_data_pool(data_db_config) do
         DataMigrate::DataMigrator.create_data_schema_table
@@ -302,74 +299,9 @@ module DataMigrate
     def self.existing_paired_data_schema
       return if ENV["SCHEMA"] || ENV["DATA_SCHEMA"]
       return unless data_db_config = data_database_config
-      return unless same_database?(data_db_config, migration_class.connection_db_config)
+      return unless SchemaPaths.same_database?(data_db_config, migration_class.connection_db_config)
 
-      environment = ActiveRecord::Tasks::DatabaseTasks.env
-      db_configs = ActiveRecord::Base.configurations.configs_for(env_name: environment)
-      schema_config, schema_path = schema_snapshot_for(db_configs, data_db_config)
-      return unless schema_path && File.file?(schema_path)
-
-      path = data_schema_path(schema_path)
-      return if same_file?(path, schema_file) || !File.file?(path)
-      return if ambiguous_data_schema_path?(path, schema_config, environment)
-
-      validate_data_schema_path(path)
-      path
-    end
-
-    def self.validate_data_schema_path(path)
-      collision = protected_rails_schema_paths.find { |schema_path| same_file?(path, schema_path) }
-      return unless collision
-
-      raise "Set DATA_SCHEMA to a separate path. #{path} would use the Rails schema dump #{collision} as data history."
-    end
-
-    def self.protected_rails_schema_paths
-      explicit_schema_path = ENV["SCHEMA"]
-      format_override = ENV["SCHEMA_FORMAT"]&.to_sym
-      schema_paths = ActiveRecord::Base.configurations.configs_for.flat_map do |db_config|
-        [schema_format_for(db_config), format_override].compact.uniq.filter_map do |format|
-          if explicit_schema_path
-            configured_schema_dump_path(db_config, format)
-          else
-            rails_schema_dump_path(db_config, format)
-          end
-        end
-      end
-      schema_paths << explicit_schema_path if explicit_schema_path
-      schema_paths
-    end
-
-    def self.configured_schema_dump_path(db_config, format)
-      # Rails' SCHEMA override hides configured dumps that still need protection.
-      return unless filename = db_config.schema_dump(format)
-
-      db_dir = ActiveRecord::Tasks::DatabaseTasks.db_dir
-      File.dirname(filename) == db_dir ? filename : File.join(db_dir, filename)
-    end
-
-    def self.same_file?(first, second)
-      File.expand_path(first) == File.expand_path(second) || File.identical?(first, second)
-    end
-
-    def self.rails_schema_dump_path(db_config, format = schema_format_for(db_config))
-      ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)
-    end
-
-    def self.schema_snapshot_for(db_configs, data_db_config)
-      return unless data_db_config
-
-      candidates = db_configs.select { |db_config| same_database?(db_config, data_db_config) }
-      candidates.unshift(data_db_config) if candidates.delete(data_db_config)
-
-      candidates.each do |db_config|
-        format = schema_format_for(db_config)
-        next unless db_config.schema_dump(format)
-
-        path = rails_schema_dump_path(db_config, format)
-        return [db_config, path] if path
-      end
-      nil
+      SchemaPaths.existing_paired_path(data_db_config, filename: schema_file_type) { schema_file }
     end
 
     def self.migrate_with_data(
@@ -424,14 +356,18 @@ module DataMigrate
       end
       data_targets = configs_by_environment.keys.to_h { |environment| [environment, data_database_config(environment)] }
       invoking_db_configs = configs_by_environment.fetch(invoking_environment, [])
+      invoking_data_target = data_targets[invoking_environment]
+      _, invoking_schema_path = SchemaPaths.matching_schema(invoking_db_configs, invoking_data_target, restoring: true)
 
       seed = false
-      dump_schema_with_data(invoking_db_configs, data_db_config: data_targets[invoking_environment]) do
+      dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do
+        # TODO(pre-extraction): Extract per-environment restore and seed decisions from the prepare flow.
         configs_by_environment.each do |environment, configs|
           data_target = data_targets.fetch(environment)
-          snapshot = schema_snapshot_for(configs, data_target)
+          snapshot = SchemaPaths.matching_schema(configs, data_target, restoring: true)
           configurations_in_restore_order(configs, snapshot).each do |db_config|
-            initialized = initialize_database_with_schema(db_config, data_db_config: data_target)
+            initialized = initialize_database_with_schema(db_config,
+              data_db_config: data_target, invoking_schema_path: invoking_schema_path)
             seed ||= seeds_for_initialized_database?(configs, db_config) if initialized
           end
         end
@@ -443,11 +379,11 @@ module DataMigrate
         # Development and test commonly share dump paths; publish only the invoking environment.
         if dump_schema_after_migration?
           invoking_db_configs.each do |db_config|
+            format = SchemaPaths.schema_format_for(db_config)
+            next unless db_config.schema_dump(format)
+
             with_temporary_pool(db_config) do
-              ActiveRecord::Tasks::DatabaseTasks.dump_schema(
-                db_config,
-                schema_format_for(db_config)
-              )
+              ActiveRecord::Tasks::DatabaseTasks.dump_schema(db_config, format)
             end
           end
         end
@@ -469,14 +405,14 @@ module DataMigrate
       return db_configs unless schema_path && File.exist?(schema_path)
 
       # An equivalent config loaded first would mark the shared database initialized.
-      first_match = db_configs.index { |db_config| same_database?(db_config, preferred_config) }
+      first_match = db_configs.index { |db_config| SchemaPaths.same_database?(db_config, preferred_config) }
       return db_configs if db_configs[first_match] == preferred_config
 
       ordered_configs = db_configs - [preferred_config]
       ordered_configs.insert(first_match, preferred_config)
     end
 
-    def self.initialize_database_with_schema(db_config, data_db_config: data_database_config(db_config.env_name))
+    def self.initialize_database_with_schema(db_config, data_db_config:, invoking_schema_path:)
       with_temporary_pool(db_config) do
         begin
           database_initialized = database_initialized?
@@ -487,7 +423,7 @@ module DataMigrate
 
         next false if database_initialized
 
-        load_schema_for(db_config, data_db_config: data_db_config)
+        load_schema_for(db_config, data_db_config: data_db_config, invoking_schema_path: invoking_schema_path)
         true
       end
     end
@@ -503,12 +439,13 @@ module DataMigrate
       end
     end
 
-    def self.load_schema_for(db_config, data_db_config: data_database_config(db_config.env_name))
-      schema_format = schema_format_for(db_config)
-      schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, schema_format)
+    def self.load_schema_for(db_config, data_db_config:, invoking_schema_path:)
+      schema_format = SchemaPaths.schema_format_for(db_config)
+      schema_path = SchemaPaths.rails_schema_dump_path(db_config, schema_format)
       return unless schema_path && File.exist?(schema_path)
 
-      history_path = data_schema_restore_path(db_config, schema_path, data_db_config)
+      history_path = SchemaPaths.restore_path(db_config, schema_path, data_db_config,
+        invoking_schema_path: invoking_schema_path, filename: schema_file_type) { schema_file }
 
       # Call Rails' database task module directly. Invoking the mixed-in helper
       # here can misresolve structure_load_flags during fresh setup.
@@ -518,84 +455,14 @@ module DataMigrate
       load(history_path) if history_path
     end
 
-    def self.data_schema_restore_path(db_config, schema_path, data_db_config)
-      return unless data_db_config && same_database?(data_db_config, db_config)
-
-      history_path = data_schema_path(schema_path)
-      if File.exist?(history_path)
-        check_data_schema_owner(history_path, db_config, db_config.env_name)
-        validate_data_schema_path(history_path)
-        return history_path
-      end
-      return if ENV["SCHEMA"] || ENV["DATA_SCHEMA"]
-      return unless DataMigrate.config.db_configuration && db_config.env_name == ActiveRecord::Tasks::DatabaseTasks.env
-
-      legacy_path = schema_file
-      return unless File.exist?(legacy_path)
-
-      raise "Cannot safely restore data migration history for #{schema_path}. " \
-        "Verify that #{legacy_path} belongs to this snapshot, then copy it to #{history_path} " \
-        "or set DATA_SCHEMA to the verified file."
-    end
-
-    def self.data_schema_path(schema_path)
-      ENV["DATA_SCHEMA"] || (schema_path ? File.join(File.dirname(schema_path), schema_file_type) : schema_file)
-    end
-
-    def self.check_data_schema_owner(path, db_config, environment)
-      return if ENV["DATA_SCHEMA"] || !ambiguous_data_schema_path?(path, db_config, environment)
-
-      raise "Set DATA_SCHEMA to a verified history path for #{db_config.name}. " \
-        "#{path} could belong to another database snapshot."
-    end
-
-    def self.ambiguous_data_schema_path?(path, db_config, environment)
-      if same_file?(path, schema_file)
-        primary = primary_database_config(environment)
-        return primary && !same_database?(primary, db_config)
-      end
-
-      configs = ActiveRecord::Base.configurations.configs_for(env_name: environment)
-      configs.any? do |other_config|
-        next false if same_database?(db_config, other_config)
-
-        schema_path = configured_schema_dump_path(other_config, schema_format_for(other_config))
-        schema_path && same_file?(path, data_schema_path(schema_path))
-      end
-    end
-
-    def self.same_database?(first, second)
-      database_connection_options(first) == database_connection_options(second)
-    end
-
-    def self.database_connection_options(db_config)
-      # Pool and schema task options can differ even when both configurations target the same database.
-      options = db_config.configuration_hash.except(
-        :pool, :min_connections, :max_connections, :checkout_timeout, :idle_timeout, :reaping_frequency,
-        :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks
-      )
-      return options unless db_config.adapter == "sqlite3"
-
-      options.delete(:timeout)
-      database = db_config.database.to_s
-      if database == ":memory:"
-        # A private in-memory database belongs to its named connection.
-        options[:database] = [database, db_config.env_name, db_config.name]
-      elsif defined?(Rails.root) && !database.empty? && !database.start_with?("file:")
-        # Match Rails' expansion of ordinary SQLite filenames.
-        options[:database] = File.expand_path(database, Rails.root)
-      end
-      options
-    end
-
     def self.seeds_for_initialized_database?(db_configs, db_config)
       # Promoting a snapshot must preserve the seed policy of earlier aliases.
       db_configs.each do |config|
         return seeds?(config) if config == db_config
-        next unless same_database?(config, db_config)
+        next unless SchemaPaths.same_database?(config, db_config)
         return true if seeds?(config)
 
-        schema_path = rails_schema_dump_path(config)
+        schema_path = SchemaPaths.rails_schema_dump_path(config)
         return false if schema_path && File.exist?(schema_path)
       end
     end
@@ -606,38 +473,18 @@ module DataMigrate
       db_config.primary?
     end
 
-    def self.schema_format_for(db_config)
-      return db_config.schema_format if db_config.respond_to?(:schema_format)
-
-      schema_format
-    end
-
     private_class_method :data_migration_versions_from,
       :same_database_config?,
       :with_data_pool,
       :restore_migration_connection,
       :run_data_migration,
       :record_migration_environment,
-      :primary_database_config,
-      :schema_snapshot_for,
-      :validate_data_schema_path,
-      :protected_rails_schema_paths,
-      :configured_schema_dump_path,
-      :same_file?,
-      :rails_schema_dump_path,
       :configurations_in_restore_order,
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,
-      :data_schema_restore_path,
-      :data_schema_path,
-      :check_data_schema_owner,
-      :ambiguous_data_schema_path?,
-      :same_database?,
-      :database_connection_options,
       :seeds_for_initialized_database?,
-      :seeds?,
-      :schema_format_for
+      :seeds?
 
     private
 

@@ -60,7 +60,7 @@ describe DataMigrate::DatabaseTasks do
     end
   end
 
-  describe "schema snapshot paths" do
+  describe "schema snapshot validation" do
     include_context "temporary database files"
 
     let(:primary_config) do
@@ -73,32 +73,15 @@ describe DataMigrate::DatabaseTasks do
       stub_database_configs(primary_config)
     end
 
-    it "protects a secondary test dump when SCHEMA selects a different file" do
-      schema_path = File.join(@directory, "data_schema.rb")
-      test_primary = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary",
-        adapter: "sqlite3", database: ":memory:")
-      test_archive = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "archive",
-        adapter: "sqlite3", database: ":memory:", schema_dump: File.basename(schema_path))
-      stub_database_configs(primary_config, test_primary, test_archive)
-      expect(test_archive).not_to be_primary
-
-      File.write(schema_path, "original Rails dump")
-      ENV["SCHEMA"] = File.join(@directory, "schema.rb")
+    it "rechecks a dangling history symlink after Rails writes its dump" do
+      schema_path = File.join(@directory, "schema.rb")
+      ENV["DATA_SCHEMA"] = File.join(@directory, "history.rb")
+      File.symlink(schema_path, ENV["DATA_SCHEMA"])
 
       expect do
-        subject.dump_schema_with_data { File.write(schema_path, "new Rails dump") }
+        subject.dump_schema_with_data { File.write(schema_path, "Rails dump") }
       end.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
-      expect(File.read(schema_path)).to eq("original Rails dump")
-    end
-
-    it "reserves the Rails dump path selected by SCHEMA_FORMAT" do
-      ENV["SCHEMA_FORMAT"] = "sql"
-      ENV["DATA_SCHEMA"] = File.join(@directory, "structure.sql")
-
-      expect do
-        subject.dump_schema_with_data { File.write(ENV["DATA_SCHEMA"], "Rails SQL dump") }
-      end.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
-      expect(File.exist?(ENV["DATA_SCHEMA"])).to be(false)
+      expect(File.read(schema_path)).to eq("Rails dump")
     end
 
     it "rejects using a Rails snapshot as data history before loading it" do
@@ -106,29 +89,9 @@ describe DataMigrate::DatabaseTasks do
       File.write(ENV["DATA_SCHEMA"], "Rails schema")
       expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:load_schema)
 
-      expect { subject.send(:load_schema_for, primary_config) }.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
-    end
-
-    it "skips an earlier alias with schema dumping disabled" do
-      disabled_alias = ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary_alias",
-        primary_config.configuration_hash.merge(schema_dump: false))
-
-      expect(subject.send(:schema_snapshot_for, [disabled_alias, primary_config], primary_config))
-        .to eq([primary_config, File.join(@directory, "schema.rb")])
-    end
-
-    it "requires a separate history path before dumping a secondary that shares the primary's directory" do
-      archive = ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "archive",
-        adapter: "sqlite3", database: File.join(@directory, "archive.sqlite3"))
-      stub_database_configs(primary_config, archive)
-      DataMigrate.config.db_configuration = archive
-      history = File.join(@directory, "data_schema.rb")
-      File.write(history, "primary data history")
-
       expect do
-        subject.dump_schema_with_data { raise "Rails started dumping" }
-      end.to raise_error(/DATA_SCHEMA.*another database snapshot/)
-      expect(File.read(history)).to eq("primary data history")
+        subject.send(:load_schema_for, primary_config, data_db_config: primary_config, invoking_schema_path: ENV["DATA_SCHEMA"])
+      end.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
     end
   end
 
@@ -290,6 +253,107 @@ describe DataMigrate::DatabaseTasks do
       expect_prepared("test")
     end
 
+    it "rejects a shared SCHEMA destination before changing databases or dumps" do
+      ENV["SCHEMA"] = File.join(@directory, "shared_schema.rb")
+      ENV["DATA_SCHEMA"] = File.join(@directory, "explicit_history.rb")
+      File.write(ENV["SCHEMA"], "existing schema")
+      File.write(ENV["DATA_SCHEMA"], "existing history")
+
+      expect { subject.prepare_all_with_data }.to raise_error(
+        match(/SCHEMA/).and(include("primary", "archive", ENV["SCHEMA"]))
+      )
+
+      expect_unmigrated("development")
+      expect_unmigrated("test")
+      expect(File.read(ENV["SCHEMA"])).to eq("existing schema")
+      expect(File.read(ENV["DATA_SCHEMA"])).to eq("existing history")
+    end
+
+    context "with separate snapshots for development and test" do
+      let(:database_names) { ["primary"] }
+      let(:test_history) { File.join(@directory, "test", "data_schema.rb") }
+      let(:development_history) { "DataMigrate::Data.define(version: #{schema_versions.last})" }
+      let(:test_history_contents) { "DataMigrate::Data.define(version: #{schema_versions.first})" }
+
+      before do
+        DataMigrate.config.data_migrations_path = subject.data_migrations_path
+        configs = @db_configs.map do |config|
+          schema_dump = "#{config.env_name}/schema.rb"
+          FileUtils.mkdir_p(File.join(@directory, config.env_name))
+          File.write(File.join(@directory, schema_dump), <<~RUBY)
+            ActiveRecord::Schema[7.0].define(version: #{schema_versions.last}) do
+              create_table(:prepare_records) do |table|
+                table.string :value
+                table.string :stage
+              end
+            end
+            ActiveRecord::Base.connection.execute("INSERT INTO prepare_records (value) VALUES ('snapshot')")
+          RUBY
+          subject.with_temporary_connection(config) { DataMigrate::RailsHelper.schema_migration.drop_table }
+          ActiveRecord::DatabaseConfigurations::HashConfig.new(
+            config.env_name, config.name, config.configuration_hash.merge(schema_dump: schema_dump)
+          )
+        end
+        stub_database_configs(*configs)
+        ENV["DATA_SCHEMA"] = File.join(@directory, "development_history.rb")
+        File.write(ENV["DATA_SCHEMA"], development_history)
+        File.write(test_history, test_history_contents)
+      end
+
+      it "restores the explicit development history and runs the pending test data migration" do
+        subject.prepare_all_with_data
+
+        expect(ActiveRecord::Base.connection.select_values("SELECT stage FROM prepare_records")).to eq([nil])
+        test_config = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
+        subject.with_temporary_connection(test_config) do |connection|
+          expect(connection.select_values("SELECT stage FROM prepare_records")).to eq(["finished"])
+        end
+        expect(File.read(test_history)).to eq(test_history_contents)
+      end
+
+      it "rejects using the explicit development history as the adjacent test history" do
+        ENV["DATA_SCHEMA"] = test_history
+
+        expect { subject.prepare_all_with_data }.to raise_error(
+          match(/DATA_SCHEMA/).and(include("test", test_history))
+        )
+        test_config = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
+        subject.with_temporary_connection(test_config) do |connection|
+          expect(connection.table_exists?(:prepare_records)).to be(false)
+        end
+      end
+
+      it "reuses the explicit history when both environments restore the same Rails dump" do
+        ENV["SCHEMA"] = File.join(@directory, "development", "schema.rb")
+
+        subject.prepare_all_with_data
+
+        test_config = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
+        subject.with_temporary_connection(test_config) do |connection|
+          expect(connection.select_values("SELECT stage FROM prepare_records")).to eq([nil])
+        end
+      end
+
+      it "restores explicit history with SCHEMA even when schema dumping is disabled" do
+        configs = @db_configs.map do |config|
+          ActiveRecord::DatabaseConfigurations::HashConfig.new(
+            config.env_name, config.name, config.configuration_hash.merge(schema_dump: false)
+          )
+        end
+        stub_database_configs(*configs)
+        ENV["SCHEMA"] = File.join(@directory, "development", "schema.rb")
+        expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:dump_schema)
+
+        subject.prepare_all_with_data
+
+        configs.each do |config|
+          subject.with_temporary_connection(config) do |connection|
+            expect(connection.select_rows("SELECT value, stage FROM prepare_records")).to eq([["snapshot", nil]])
+          end
+        end
+      end
+    end
+
     context "with a named primary override" do
       before do
         allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("development"))
@@ -383,6 +447,7 @@ describe DataMigrate::DatabaseTasks do
       it "runs pending data migrations for an explicit SCHEMA beside an unrelated shared dump" do
         File.write(legacy_history_path, data_schema)
         ENV["SCHEMA"] = archive_schema_path
+        stub_database_configs(*@db_configs.reject(&:primary?))
 
         subject.prepare_all_with_data
 
@@ -452,6 +517,22 @@ describe DataMigrate::DatabaseTasks do
         subject.with_temporary_connection(archive_config) do |connection|
           expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
           expect(connection.select_values("SELECT value FROM prepare_records")).to be_empty
+        end
+      end
+
+      it "restores and writes history under the custom data schema filename" do
+        filename = "archive_history.rb"
+        history_path = File.join(File.dirname(archive_schema_path), filename)
+        allow(subject).to receive(:schema_file_type).and_return(filename)
+        File.write(history_path, data_schema)
+        File.write(archive_schema_path, File.read(archive_schema_path).sub("    table.string :value\n", ""))
+
+        subject.prepare_all_with_data
+
+        expect(File.read(history_path)).to include("2020_01_01_000003")
+        expect(File.exist?(paired_history_path)).to be(false)
+        subject.with_temporary_connection(archive_config) do
+          expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
         end
       end
 
@@ -693,6 +774,7 @@ describe DataMigrate::DatabaseTasks do
         snapshot_directory = File.join(@directory, "snapshots")
         Dir.mkdir(snapshot_directory)
         ENV["SCHEMA"] = File.join(snapshot_directory, "schema.rb")
+        stub_database_configs(*@db_configs.select(&:primary?))
 
         Rake::Task["db:migrate:with_data"].invoke
 
@@ -759,6 +841,7 @@ describe DataMigrate::DatabaseTasks do
         snapshot_directory = File.join(@directory, "snapshots")
         Dir.mkdir(snapshot_directory)
         ENV["SCHEMA"] = File.join(snapshot_directory, "schema.rb")
+        stub_database_configs(*@db_configs.select(&:primary?))
         paired_history_path = File.join(snapshot_directory, "data_schema.rb")
         DataMigrate.config.data_migrations_path = subject.data_migrations_path
         File.write(File.join(subject.data_migrations_path.first, "20200101000003_prepare_finish.rb"), <<~RUBY)
