@@ -4,6 +4,7 @@ module DataMigrate
       @migrations_paths = migrations_paths || "db/data"
     end
 
+    # TODO(pre-extraction): Wrap the migrator builder arguments in up, down, and run.
     def up(target_version = nil)
       selected_migrations = if block_given?
                               migrations.select { |m| yield m }
