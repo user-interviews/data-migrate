@@ -351,6 +351,7 @@ describe DataMigrate::DatabaseTasks do
         end
 
         it "rejects the default history collision before either restore" do
+          allow(subject).to receive(:dump_schema_after_migration?).and_return(false)
           files = schema_dumps.values.map { |dump| File.join(@directory, dump) } + [test_history]
           contents = files.to_h { |path| [path, File.read(path)] }
 
@@ -359,6 +360,17 @@ describe DataMigrate::DatabaseTasks do
           )
           expect_snapshots_unrestored(contents)
           expect(subject).not_to have_received(:load_seed)
+        end
+
+        it "restores both snapshots when history is absent and dumping is disabled" do
+          allow(subject).to receive(:dump_schema_after_migration?).and_return(false)
+          File.delete(test_history)
+
+          subject.prepare_all_with_data
+
+          expect_prepared("development")
+          expect_prepared("test")
+          expect(File.exist?(test_history)).to be(false)
         end
 
         it "rejects the collision without creating a missing SQLite database" do

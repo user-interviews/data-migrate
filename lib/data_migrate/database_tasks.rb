@@ -452,7 +452,8 @@ module DataMigrate
         next unless yield(environment)
 
         history_path = SchemaPaths.shared_history_path(invoking_schema_path, schema_path, invoking_history, filename: schema_file_type)
-        next unless history_path
+        # A missing history can only conflict with a write, which dump preflight checks separately.
+        next unless history_path && File.exist?(history_path)
 
         raise "Set DATA_SCHEMA to a separate path. #{history_path} is shared by " \
           "#{invoking_schema_path || 'the invoking snapshot'} and #{environment}/#{db_config.name} at #{schema_path}."
