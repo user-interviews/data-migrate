@@ -918,6 +918,77 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
+      context "with a snapshot for a task-disabled database" do
+        let(:excluded_environment) { "development" }
+        let(:excluded_name) { "archive" }
+        let(:excluded_dump) { "snapshots/excluded.sql" }
+        let(:snapshot_path) { File.join(@directory, excluded_dump) }
+        let(:snapshot_contents) { "CREATE TABLE archived_records (id integer);\n" }
+        let(:history_path) { File.join(@directory, "snapshots/data_schema.rb") }
+        let(:history_contents) { "DataMigrate::Data.define(version: #{archive_version})\n" }
+
+        before do
+          Dir.mkdir(File.dirname(snapshot_path))
+          primary = @db_configs.find { |config| config.env_name == "development" && config.name == "primary" }
+          excluded = @db_configs.find { |config| config.env_name == excluded_environment && config.name == excluded_name }
+          stub_database_configs(
+            ActiveRecord::DatabaseConfigurations::HashConfig.new(primary.env_name, primary.name,
+              primary.configuration_hash.merge(schema_dump: "snapshots/primary.sql")),
+            ActiveRecord::DatabaseConfigurations::HashConfig.new(excluded.env_name, excluded.name,
+              excluded.configuration_hash.merge(schema_dump: excluded_dump, database_tasks: false))
+          )
+          File.write(snapshot_path, snapshot_contents)
+        end
+
+        context "in the test environment" do
+          let(:excluded_environment) { "test" }
+          let(:excluded_name) { "primary" }
+
+          it "protects the test history before migrating development" do
+            File.write(history_path, history_contents)
+
+            expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*shared.*test/)
+            expect_unmigrated("development")
+            expect(File.read(history_path)).to eq(history_contents)
+          end
+        end
+
+        it "rejects ambiguous adjacent history before migrating the primary" do
+          File.write(history_path, history_contents)
+
+          expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*another database snapshot/)
+          expect_unmigrated("development")
+          expect(File.read(history_path)).to eq(history_contents)
+        end
+
+        it "allows a paired dump if the excluded database has no snapshot" do
+          File.delete(snapshot_path)
+
+          Rake::Task["db:migrate:with_data"].invoke
+
+          expect_prepared("development")
+          expect(File.exist?(history_path)).to be(true)
+        end
+
+        it "rejects an explicit data history destination that would overwrite the excluded Rails dump" do
+          ENV["DATA_SCHEMA"] = snapshot_path
+
+          expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*Rails schema dump/)
+          expect_unmigrated("development")
+          expect(File.read(snapshot_path)).to eq(snapshot_contents)
+        end
+
+        context "when the excluded Rails dump uses the default history path" do
+          let(:excluded_dump) { "snapshots/data_schema.rb" }
+
+          it "rejects the overwrite before migrating the primary" do
+            expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA/)
+            expect_unmigrated("development")
+            expect(File.read(snapshot_path)).to eq(snapshot_contents)
+          end
+        end
+      end
+
       it "keeps an established custom pair current after a standalone data migration" do
         primary = ActiveRecord::Base.connection_db_config
         custom_primary = ActiveRecord::DatabaseConfigurations::HashConfig.new(

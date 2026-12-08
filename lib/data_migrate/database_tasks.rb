@@ -257,18 +257,20 @@ module DataMigrate
       end
     end
 
-    def self.data_database_config(environment = ActiveRecord::Tasks::DatabaseTasks.env)
+    def self.data_database_config(environment = ActiveRecord::Tasks::DatabaseTasks.env, include_hidden: false)
       configurations = ActiveRecord::Base.configurations
       configuration = DataMigrate.config.db_configuration
       if configuration
         return configurations.resolve(configuration) if environment == ActiveRecord::Tasks::DatabaseTasks.env
-        return configurations.configs_for(env_name: environment, name: configuration.to_s) if configuration.is_a?(Symbol)
+        if configuration.is_a?(Symbol)
+          return configurations.configs_for(env_name: environment, name: configuration.to_s, include_hidden: include_hidden)
+        end
 
         return
       end
 
-      db_config = SchemaPaths.primary_database_config(environment)
-      db_config if db_config&.database_tasks?
+      db_config = SchemaPaths.primary_database_config(environment, include_hidden: include_hidden)
+      db_config if include_hidden || db_config&.database_tasks?
     end
 
     def self.dump_schema_with_data(db_configs = nil, data_db_config: data_database_config, format: ENV["SCHEMA_FORMAT"]&.to_sym)

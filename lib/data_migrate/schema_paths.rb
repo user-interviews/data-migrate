@@ -122,10 +122,10 @@ module DataMigrate
     end
 
     # An excluded primary still owns the primary's snapshot path.
-    def primary_database_config(environment)
+    def primary_database_config(environment, include_hidden: false)
       configurations = ActiveRecord::Base.configurations
       configurations.configs_for(env_name: environment, name: "primary", include_hidden: true) ||
-        configurations.configs_for(env_name: environment).find(&:primary?)
+        configurations.configs_for(env_name: environment, include_hidden: include_hidden).find(&:primary?)
     end
 
     # Separate Rails configurations for the same physical database can share history.
@@ -147,19 +147,30 @@ module DataMigrate
 
     private
 
+    def snapshot_configurations(environment = nil)
+      ActiveRecord::Base.configurations.configs_for(env_name: environment, include_hidden: true).reject(&:replica?)
+    end
+
     def conflicting_history_snapshot(path, schema_path, environment, filename:)
-      ActiveRecord::Base.configurations.configs_for.group_by(&:env_name).each do |other_environment, configs|
+      snapshot_configurations.group_by(&:env_name).each do |other_environment, configs|
         next if other_environment == environment
 
-        # A snapshot can still own history when this run skips its database or sets SCHEMA.
-        other_target = DataMigrate::DatabaseTasks.data_database_config(other_environment)
-        other_config, other_schema_path = matching_schema(configs, other_target) do |db_config, format|
+        # A task-disabled alias must not hide the snapshot Rails can still restore.
+        eligible_configs, disabled_configs = configs.partition(&:database_tasks?)
+        other_target = DataMigrate::DatabaseTasks.data_database_config(other_environment, include_hidden: true)
+        other_config, other_schema_path = matching_schema(eligible_configs, other_target) do |db_config, format|
           configured_path = configured_schema_dump_path(db_config, format)
           configured_path if configured_path && File.file?(configured_path)
         end
         if other_schema_path && shared_history_path(schema_path, other_schema_path, path, filename: filename)
           return [other_config, other_schema_path]
         end
+
+        disabled_conflict = matching_schema(disabled_configs, other_target) do |db_config, format|
+          configured_path = configured_schema_dump_path(db_config, format)
+          configured_path if configured_path && shared_history_path(schema_path, configured_path, path, filename: filename)
+        end
+        return disabled_conflict if disabled_conflict
       end
       nil
     end
@@ -181,8 +192,7 @@ module DataMigrate
         return primary && !same_database?(primary, db_config)
       end
 
-      configs = ActiveRecord::Base.configurations.configs_for(env_name: environment)
-      configs.any? do |other_config|
+      snapshot_configurations(environment).any? do |other_config|
         next false if same_database?(db_config, other_config)
 
         schema_path = configured_schema_dump_path(other_config, schema_format_for(other_config))
@@ -194,9 +204,9 @@ module DataMigrate
     def protected_rails_schema_paths
       explicit_schema_path = ENV["SCHEMA"]
       format_override = ENV["SCHEMA_FORMAT"]&.to_sym
-      schema_paths = ActiveRecord::Base.configurations.configs_for.flat_map do |db_config|
+      schema_paths = snapshot_configurations.flat_map do |db_config|
         [schema_format_for(db_config), format_override].compact.uniq.filter_map do |format|
-          if explicit_schema_path
+          if explicit_schema_path || !db_config.database_tasks?
             configured_schema_dump_path(db_config, format)
           else
             rails_schema_dump_path(db_config, format)
@@ -212,7 +222,9 @@ module DataMigrate
       return unless filename = db_config.schema_dump(format)
 
       db_dir = ActiveRecord::Tasks::DatabaseTasks.db_dir
-      File.dirname(filename) == db_dir ? filename : File.join(db_dir, filename)
+      path = File.dirname(filename) == db_dir ? filename : File.join(db_dir, filename)
+      # Task-disabled databases can still own snapshots left on disk.
+      path if db_config.database_tasks? || File.file?(path)
     end
 
     # Expanded paths catch collisions before files exist. File identity catches links.

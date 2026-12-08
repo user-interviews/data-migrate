@@ -110,4 +110,50 @@ describe DataMigrate::SchemaPaths do
       schema_paths.dump_path(archive, filename: "archive_history.rb") { default_path }
     end.to raise_error(/DATA_SCHEMA.*another database snapshot/)
   end
+
+  context "when eligible and task-disabled aliases have test snapshots" do
+    let(:development_config) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
+        primary_config.configuration_hash.merge(schema_dump: "snapshots/development.sql"))
+    end
+    let(:test_primary) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary",
+        adapter: "sqlite3", database: File.join(@directory, "test.sqlite3"), schema_dump: false)
+    end
+    let(:eligible_dump) { "snapshots/eligible.sql" }
+    let(:disabled_dump) { "separate/disabled.sql" }
+    let(:eligible_alias) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "eligible_alias",
+        test_primary.configuration_hash.merge(schema_dump: eligible_dump))
+    end
+    let(:disabled_alias) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "disabled_alias",
+        test_primary.configuration_hash.merge(schema_dump: disabled_dump, database_tasks: false))
+    end
+    let(:aliases) { [disabled_alias, eligible_alias] }
+
+    before do
+      %w[snapshots separate].each { |directory| Dir.mkdir(File.join(@directory, directory)) }
+      [eligible_dump, disabled_dump].each { |dump| File.write(File.join(@directory, dump), "Rails snapshot") }
+      stub_database_configs(development_config, test_primary, *aliases)
+    end
+
+    it "protects eligible history even when a task-disabled alias comes first" do
+      expect do
+        schema_paths.dump_path(development_config, filename: filename) { default_path }
+      end.to raise_error(/DATA_SCHEMA.*shared.*test\/eligible_alias/)
+    end
+
+    context "when the task-disabled alias shares the history path" do
+      let(:eligible_dump) { "separate/eligible.sql" }
+      let(:disabled_dump) { "snapshots/disabled.sql" }
+      let(:aliases) { [eligible_alias, disabled_alias] }
+
+      it "protects task-disabled history even when an eligible alias comes first" do
+        expect do
+          schema_paths.dump_path(development_config, filename: filename) { default_path }
+        end.to raise_error(/DATA_SCHEMA.*shared.*test\/disabled_alias/)
+      end
+    end
+  end
 end
