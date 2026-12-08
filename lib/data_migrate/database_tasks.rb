@@ -282,7 +282,7 @@ module DataMigrate
         end
       end
 
-      yield filename
+      yield
       return unless filename
 
       # A Rails dump can make a previously dangling symlink resolve to its file.
@@ -364,16 +364,10 @@ module DataMigrate
       end
 
       seed = false
-      dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do |history_dump_path|
+      dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do
         snapshots = prepare_snapshots(restore_order, data_targets)
         _, restore_path = snapshots[invoking_environment]
         invoking_schema_path = restore_path || invoking_schema_path
-
-        # An initialized database can still need its history for a future restore.
-        if history_dump_path
-          _, dump_schema_path = SchemaPaths.matching_schema(invoking_db_configs, invoking_data_target)
-          validate_prepare_history_ownership!(snapshots, invoking_environment, dump_schema_path, history_dump_path)
-        end
 
         pending_restores = snapshots.reject { |_environment, (db_config, _path)| initialized_for_prepare?(db_config) }
         invoking_history = ENV["DATA_SCHEMA"] || SchemaPaths.history_path(invoking_schema_path, filename: schema_file_type)
@@ -455,7 +449,7 @@ module DataMigrate
     def self.validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_schema_path, invoking_history)
       snapshots.each do |environment, (db_config, schema_path)|
         next if environment == invoking_environment
-        next if block_given? && !yield(environment)
+        next unless yield(environment)
 
         history_path = SchemaPaths.shared_history_path(invoking_schema_path, schema_path, invoking_history, filename: schema_file_type)
         next unless history_path

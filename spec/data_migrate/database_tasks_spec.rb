@@ -217,6 +217,7 @@ describe DataMigrate::DatabaseTasks do
     end
 
     it "migrates schema and data in order in both environments before dumping only development" do
+      %w[schema.rb archive_schema.rb].each { |dump| File.write(File.join(@directory, dump), "previous Rails schema") }
       entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
       ActiveRecord::Base.establish_connection(entry_config)
       expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:dump_schema).with(anything, anything).twice.and_wrap_original do |method, *args|
@@ -376,6 +377,15 @@ describe DataMigrate::DatabaseTasks do
           expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:dump_schema)
 
           expect { subject.prepare_all_with_data }.to raise_error(/DATA_SCHEMA.*shared/)
+          expect(File.read(test_history)).to eq(test_history_contents)
+        end
+
+        it "protects the test history even when Rails skips the test database" do
+          ENV["SKIP_TEST_DATABASE"] = "1"
+          expect(subject).not_to receive(:migrate_with_data)
+          expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:dump_schema)
+
+          expect { subject.prepare_all_with_data }.to raise_error(/DATA_SCHEMA.*shared.*test/)
           expect(File.read(test_history)).to eq(test_history_contents)
         end
 
@@ -856,6 +866,44 @@ describe DataMigrate::DatabaseTasks do
 
         expect(File.read(File.join(snapshot_directory, "data_schema.rb"))).to include("2020_01_01_000003")
         expect(File.exist?(File.join(@directory, "data_schema.rb"))).to be(false)
+      end
+
+      context "when a custom history path also belongs to a test snapshot" do
+        let(:database_names) { ["primary"] }
+        let(:snapshot_directory) { File.join(@directory, "snapshots") }
+        let(:test_history) { File.join(snapshot_directory, "data_schema.rb") }
+        let(:test_history_contents) { "DataMigrate::Data.define(version: #{schema_versions.first})\n" }
+
+        before do
+          Dir.mkdir(snapshot_directory)
+          configs = @db_configs.map do |config|
+            dump = "snapshots/#{config.env_name}.rb"
+            File.write(File.join(@directory, dump), "Rails schema for #{config.env_name}")
+            ActiveRecord::DatabaseConfigurations::HashConfig.new(
+              config.env_name, config.name, config.configuration_hash.merge(schema_dump: dump)
+            )
+          end
+          stub_database_configs(*configs)
+          File.write(test_history, test_history_contents)
+        end
+
+        it "rejects a temporary SCHEMA override that would overwrite the configured test history before migrating" do
+          ENV["SCHEMA"] = File.join(snapshot_directory, "temporary_schema.rb")
+          expect(subject).not_to receive(:migrate_with_data)
+
+          expect { Rake::Task["db:migrate:with_data"].invoke }.to raise_error(/DATA_SCHEMA.*shared.*test/)
+          expect(File.read(test_history)).to eq(test_history_contents)
+          expect(File.exist?(ENV["SCHEMA"])).to be(false)
+        end
+
+        it "writes the standalone history and skips the optional copy into the shared path" do
+          record_data_versions(*schema_versions)
+
+          Rake::Task["data:dump"].invoke
+
+          expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
+          expect(File.read(test_history)).to eq(test_history_contents)
+        end
       end
 
       it "keeps an established custom pair current after a standalone data migration" do

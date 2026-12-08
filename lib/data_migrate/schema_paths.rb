@@ -16,6 +16,11 @@ module DataMigrate
       path = explicit_path || history_path(schema_path, filename: filename) || default_path.call
       validate_history_path!(path, schema_config || data_db_config, environment,
         explicit: explicit_path, filename: filename, &default_path)
+      other_config, other_schema_path = conflicting_history_snapshot(path, schema_path, environment, filename: filename)
+      if other_config
+        raise "Set DATA_SCHEMA to a separate path. #{path} is shared by " \
+          "#{schema_path || 'the invoking snapshot'} and #{other_config.env_name}/#{other_config.name} at #{other_schema_path}."
+      end
       path
     end
 
@@ -80,6 +85,7 @@ module DataMigrate
       default_path = yield
       return if same_file?(path, default_path) || !File.file?(path)
       return if ambiguous_history_path?(path, schema_config, environment, default_path, filename: filename)
+      return if conflicting_history_snapshot(path, schema_path, environment, filename: filename)
 
       validate_no_schema_collision!(path)
       path
@@ -97,7 +103,7 @@ module DataMigrate
         # Rails honors SCHEMA when loading even for a configuration that never writes dumps.
         next unless restoring || db_config.schema_dump(schema_format)
 
-        path = rails_schema_dump_path(db_config, schema_format)
+        path = block_given? ? yield(db_config, schema_format) : rails_schema_dump_path(db_config, schema_format)
         return [db_config, path] if path
       end
       nil
@@ -140,6 +146,23 @@ module DataMigrate
     end
 
     private
+
+    def conflicting_history_snapshot(path, schema_path, environment, filename:)
+      ActiveRecord::Base.configurations.configs_for.group_by(&:env_name).each do |other_environment, configs|
+        next if other_environment == environment
+
+        # A snapshot can still own history when this run skips its database or sets SCHEMA.
+        other_target = DataMigrate::DatabaseTasks.data_database_config(other_environment)
+        other_config, other_schema_path = matching_schema(configs, other_target) do |db_config, format|
+          configured_path = configured_schema_dump_path(db_config, format)
+          configured_path if configured_path && File.file?(configured_path)
+        end
+        if other_schema_path && shared_history_path(schema_path, other_schema_path, path, filename: filename)
+          return [other_config, other_schema_path]
+        end
+      end
+      nil
+    end
 
     # Explicit DATA_SCHEMA resolves ownership ambiguity. Rails dumps are still protected.
     def validate_history_path!(path, db_config, environment, explicit:, filename:)
