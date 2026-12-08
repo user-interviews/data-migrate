@@ -358,17 +358,24 @@ module DataMigrate
       invoking_db_configs = configs_by_environment.fetch(invoking_environment, [])
       invoking_data_target = data_targets[invoking_environment]
       _, invoking_schema_path = SchemaPaths.matching_schema(invoking_db_configs, invoking_data_target, restoring: true)
+      restore_order = configs_by_environment.to_h do |environment, configs|
+        snapshot = SchemaPaths.matching_schema(configs, data_targets.fetch(environment), restoring: true)
+        [environment, configurations_in_restore_order(configs, snapshot)]
+      end
 
       seed = false
       dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do
+        snapshots = prepare_snapshots(restore_order, data_targets)
+        invoking_config, restore_path = snapshots[invoking_environment]
+        invoking_schema_path = restore_path || invoking_schema_path
+        validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_config, invoking_schema_path)
+
         # TODO(pre-extraction): Extract per-environment restore and seed decisions from the prepare flow.
-        configs_by_environment.each do |environment, configs|
-          data_target = data_targets.fetch(environment)
-          snapshot = SchemaPaths.matching_schema(configs, data_target, restoring: true)
-          configurations_in_restore_order(configs, snapshot).each do |db_config|
+        restore_order.each do |environment, configs|
+          configs.each do |db_config|
             initialized = initialize_database_with_schema(db_config,
-              data_db_config: data_target, invoking_schema_path: invoking_schema_path)
-            seed ||= seeds_for_initialized_database?(configs, db_config) if initialized
+              data_db_config: data_targets.fetch(environment), invoking_schema_path: invoking_schema_path)
+            seed ||= seeds_for_initialized_database?(configs_by_environment.fetch(environment), db_config) if initialized
           end
         end
 
@@ -410,6 +417,50 @@ module DataMigrate
 
       ordered_configs = db_configs - [preferred_config]
       ordered_configs.insert(first_match, preferred_config)
+    end
+
+    def self.prepare_snapshots(restore_order, data_targets)
+      restore_order.each_with_object({}) do |(environment, configs), snapshots|
+        data_target = data_targets.fetch(environment)
+        next unless data_target
+
+        configs.each do |db_config|
+          next unless SchemaPaths.same_database?(db_config, data_target)
+
+          path = SchemaPaths.rails_schema_dump_path(db_config)
+          next unless path && File.exist?(path)
+
+          snapshots[environment] = [db_config, path]
+          break
+        end
+      end
+    end
+
+    def self.validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_config, invoking_schema_path)
+      snapshots.each do |environment, (db_config, schema_path)|
+        next if environment == invoking_environment
+
+        history_path = SchemaPaths.shared_history_path(invoking_schema_path, schema_path, filename: schema_file_type)
+        next unless history_path
+        next if initialized_for_prepare?(db_config) && (!invoking_config || initialized_for_prepare?(invoking_config))
+
+        raise "Set DATA_SCHEMA to a separate path. #{history_path} is shared by " \
+          "#{invoking_schema_path || 'the invoking snapshot'} and #{environment}/#{db_config.name} at #{schema_path}."
+      end
+    end
+
+    def self.initialized_for_prepare?(db_config)
+      if db_config.adapter == "sqlite3"
+        database = db_config.database.to_s
+        # Looking up migration metadata would create a missing SQLite file.
+        unless database == ":memory:" || database.start_with?("file:")
+          return false unless File.exist?(File.expand_path(database, Rails.root))
+        end
+      end
+
+      with_data_pool(db_config) { database_initialized? }
+    rescue ActiveRecord::NoDatabaseError
+      false
     end
 
     def self.initialize_database_with_schema(db_config, data_db_config:, invoking_schema_path:)
@@ -480,6 +531,9 @@ module DataMigrate
       :run_data_migration,
       :record_migration_environment,
       :configurations_in_restore_order,
+      :prepare_snapshots,
+      :validate_prepare_history_ownership!,
+      :initialized_for_prepare?,
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,

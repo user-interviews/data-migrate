@@ -271,15 +271,16 @@ describe DataMigrate::DatabaseTasks do
 
     context "with separate snapshots for development and test" do
       let(:database_names) { ["primary"] }
-      let(:test_history) { File.join(@directory, "test", "data_schema.rb") }
+      let(:schema_dumps) { { "development" => "development/schema.rb", "test" => "test/schema.rb" } }
+      let(:test_history) { File.join(@directory, File.dirname(schema_dumps.fetch("test")), "data_schema.rb") }
       let(:development_history) { "DataMigrate::Data.define(version: #{schema_versions.last})" }
       let(:test_history_contents) { "DataMigrate::Data.define(version: #{schema_versions.first})" }
 
       before do
         DataMigrate.config.data_migrations_path = subject.data_migrations_path
         configs = @db_configs.map do |config|
-          schema_dump = "#{config.env_name}/schema.rb"
-          FileUtils.mkdir_p(File.join(@directory, config.env_name))
+          schema_dump = schema_dumps.fetch(config.env_name)
+          FileUtils.mkdir_p(File.join(@directory, File.dirname(schema_dump)))
           File.write(File.join(@directory, schema_dump), <<~RUBY)
             ActiveRecord::Schema[7.0].define(version: #{schema_versions.last}) do
               create_table(:prepare_records) do |table|
@@ -300,6 +301,16 @@ describe DataMigrate::DatabaseTasks do
         File.write(test_history, test_history_contents)
       end
 
+      def expect_snapshots_unrestored(contents)
+        @db_configs.each do |config|
+          subject.with_temporary_connection(config) do |connection|
+            expect(connection.table_exists?(:prepare_records)).to be(false)
+            expect(DataMigrate::RailsHelper.schema_migration.table_exists?).to be(false)
+          end
+        end
+        expect(contents.keys.to_h { |path| [path, File.read(path)] }).to eq(contents)
+      end
+
       it "restores the explicit development history and runs the pending test data migration" do
         subject.prepare_all_with_data
 
@@ -311,15 +322,61 @@ describe DataMigrate::DatabaseTasks do
         expect(File.read(test_history)).to eq(test_history_contents)
       end
 
-      it "rejects using the explicit development history as the adjacent test history" do
+      it "rejects the explicit history collision before either restore and seeds development on retry" do
+        development_path = ENV["DATA_SCHEMA"]
+        files = schema_dumps.values.map { |dump| File.join(@directory, dump) } + [development_path, test_history]
+        contents = files.to_h { |path| [path, File.read(path)] }
+        allow(subject).to receive(:seeds?).and_call_original
+        allow(subject).to receive(:seeds?).with(have_attributes(env_name: "test")).and_return(false)
         ENV["DATA_SCHEMA"] = test_history
 
         expect { subject.prepare_all_with_data }.to raise_error(
           match(/DATA_SCHEMA/).and(include("test", test_history))
         )
-        test_config = ActiveRecord::Base.configurations.configs_for(env_name: "test", name: "primary")
-        subject.with_temporary_connection(test_config) do |connection|
-          expect(connection.table_exists?(:prepare_records)).to be(false)
+        expect_snapshots_unrestored(contents)
+        expect(subject).not_to have_received(:load_seed)
+
+        ENV["DATA_SCHEMA"] = development_path
+        subject.prepare_all_with_data
+
+        expect(subject).to have_received(:load_seed).once
+      end
+
+      context "when distinct Rails dumps share an adjacent history" do
+        let(:schema_dumps) { { "development" => "snapshots/development.rb", "test" => "snapshots/test.rb" } }
+
+        before do
+          ENV.delete("DATA_SCHEMA")
+        end
+
+        it "rejects the default history collision before either restore" do
+          files = schema_dumps.values.map { |dump| File.join(@directory, dump) } + [test_history]
+          contents = files.to_h { |path| [path, File.read(path)] }
+
+          expect { subject.prepare_all_with_data }.to raise_error(
+            match(/DATA_SCHEMA/).and(include("development.rb", "test.rb", test_history))
+          )
+          expect_snapshots_unrestored(contents)
+          expect(subject).not_to have_received(:load_seed)
+        end
+
+        it "rejects the collision without creating a missing SQLite database" do
+          test_config = @db_configs.find { |config| config.env_name == "test" }
+          ActiveRecord::Base.connection_handler.clear_all_connections!
+          File.delete(test_config.database)
+
+          expect { subject.prepare_all_with_data }.to raise_error(/DATA_SCHEMA.*shared/)
+
+          expect(File.exist?(test_config.database)).to be(false)
+        end
+
+        it "lets prepare migrate initialized databases without restoring either snapshot" do
+          %w[development test].each { |environment| subject.migrate_with_data(environment: environment) }
+          expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:load_schema)
+
+          subject.prepare_all_with_data
+
+          expect(subject).not_to have_received(:load_seed)
         end
       end
 

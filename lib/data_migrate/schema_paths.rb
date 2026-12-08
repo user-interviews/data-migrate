@@ -46,10 +46,6 @@ module DataMigrate
       explicit_path = ENV["DATA_SCHEMA"]
       explicit = explicit_path && invoking_schema_path && same_file?(invoking_schema_path, schema_path)
       path = explicit ? explicit_path : history_path(schema_path, filename: filename)
-      if explicit_path && !explicit && same_file?(path, explicit_path)
-        raise "Set DATA_SCHEMA to a separate path. #{path} is also the adjacent history for " \
-          "#{db_config.env_name}/#{db_config.name} at #{schema_path}."
-      end
 
       if File.exist?(path)
         validate_history_path!(path, db_config, db_config.env_name, explicit: explicit, filename: filename, &default_path)
@@ -63,6 +59,14 @@ module DataMigrate
       raise "Cannot safely restore data migration history for #{schema_path}. " \
         "Verify that #{legacy_path} belongs to this snapshot, then copy it to #{path} " \
         "or set DATA_SCHEMA to the verified file."
+    end
+
+    def shared_history_path(invoking_schema_path, schema_path, filename:)
+      return if invoking_schema_path && same_file?(invoking_schema_path, schema_path)
+
+      invoking_history = ENV["DATA_SCHEMA"] || history_path(invoking_schema_path, filename: filename)
+      adjacent_history = history_path(schema_path, filename: filename)
+      adjacent_history if invoking_history && same_file?(invoking_history, adjacent_history)
     end
 
     # A standalone dump can refresh a distinct pair when both files exist and ownership is clear.
