@@ -370,8 +370,18 @@ describe DataMigrate::DatabaseTasks do
           expect(File.exist?(test_config.database)).to be(false)
         end
 
-        it "lets prepare migrate initialized databases without restoring either snapshot" do
+        it "rejects a history dump that would overwrite the initialized test database's history" do
           %w[development test].each { |environment| subject.migrate_with_data(environment: environment) }
+          expect(subject).not_to receive(:migrate_with_data)
+          expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:dump_schema)
+
+          expect { subject.prepare_all_with_data }.to raise_error(/DATA_SCHEMA.*shared/)
+          expect(File.read(test_history)).to eq(test_history_contents)
+        end
+
+        it "lets prepare migrate initialized databases when there are no restores or dumps" do
+          %w[development test].each { |environment| subject.migrate_with_data(environment: environment) }
+          allow(subject).to receive(:dump_schema_after_migration?).and_return(false)
           expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:load_schema)
 
           subject.prepare_all_with_data
@@ -514,21 +524,30 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
-      it "stops before schema load until the legacy history is verified and paired" do
+      it "rejects ambiguous archive history before restoring the primary and seeds on retry" do
+        primary_config = ActiveRecord::Base.connection_db_config
+        subject.with_temporary_connection(primary_config) { DataMigrate::RailsHelper.schema_migration.drop_table }
+        FileUtils.cp(archive_schema_path, File.join(@directory, "schema.rb"))
         File.write(legacy_history_path, data_schema)
         File.write(archive_schema_path, File.read(archive_schema_path).sub("    table.string :value\n", ""))
+        allow(subject).to receive(:seeds?).and_call_original
+        allow(subject).to receive(:seeds?).with(have_attributes(env_name: "test")).and_return(false)
 
         expect { subject.prepare_all_with_data }.to raise_error(
           match(/DATA_SCHEMA/).and(include(legacy_history_path, paired_history_path))
         )
-        subject.with_temporary_connection(archive_config) do |connection|
-          expect(connection.table_exists?(:prepare_records)).to be(false)
-          expect(DataMigrate::RailsHelper.schema_migration.table_exists?).to be(false)
+        [primary_config, archive_config].each do |config|
+          subject.with_temporary_connection(config) do |connection|
+            expect(connection.table_exists?(:prepare_records)).to be(false)
+            expect(DataMigrate::RailsHelper.schema_migration.table_exists?).to be(false)
+          end
         end
+        expect(subject).not_to have_received(:load_seed)
 
         FileUtils.cp(legacy_history_path, paired_history_path)
         subject.prepare_all_with_data
 
+        expect(subject).to have_received(:load_seed).once
         subject.with_temporary_connection(archive_config) do |connection|
           expect(connection.column_exists?(:prepare_records, :value)).to be(false)
           expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)

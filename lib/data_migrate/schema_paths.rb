@@ -61,12 +61,12 @@ module DataMigrate
         "or set DATA_SCHEMA to the verified file."
     end
 
-    def shared_history_path(invoking_schema_path, schema_path, filename:)
+    def shared_history_path(invoking_schema_path, schema_path, invoking_history, filename:)
+      return unless invoking_history
       return if invoking_schema_path && same_file?(invoking_schema_path, schema_path)
 
-      invoking_history = ENV["DATA_SCHEMA"] || history_path(invoking_schema_path, filename: filename)
       adjacent_history = history_path(schema_path, filename: filename)
-      adjacent_history if invoking_history && same_file?(invoking_history, adjacent_history)
+      adjacent_history if same_file?(invoking_history, adjacent_history)
     end
 
     # A standalone dump can refresh a distinct pair when both files exist and ownership is clear.

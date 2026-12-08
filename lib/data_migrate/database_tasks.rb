@@ -282,7 +282,7 @@ module DataMigrate
         end
       end
 
-      yield
+      yield filename
       return unless filename
 
       # A Rails dump can make a previously dangling symlink resolve to its file.
@@ -364,11 +364,27 @@ module DataMigrate
       end
 
       seed = false
-      dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do
+      dump_schema_with_data(invoking_db_configs, data_db_config: invoking_data_target, format: nil) do |history_dump_path|
         snapshots = prepare_snapshots(restore_order, data_targets)
-        invoking_config, restore_path = snapshots[invoking_environment]
+        _, restore_path = snapshots[invoking_environment]
         invoking_schema_path = restore_path || invoking_schema_path
-        validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_config, invoking_schema_path)
+
+        # An initialized database can still need its history for a future restore.
+        if history_dump_path
+          _, dump_schema_path = SchemaPaths.matching_schema(invoking_db_configs, invoking_data_target)
+          validate_prepare_history_ownership!(snapshots, invoking_environment, dump_schema_path, history_dump_path)
+        end
+
+        pending_restores = snapshots.reject { |_environment, (db_config, _path)| initialized_for_prepare?(db_config) }
+        invoking_history = ENV["DATA_SCHEMA"] || SchemaPaths.history_path(invoking_schema_path, filename: schema_file_type)
+        validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_schema_path, invoking_history) do |environment|
+          pending_restores.key?(environment) || pending_restores.key?(invoking_environment)
+        end
+        # Reject invalid history before an earlier restore can consume seed eligibility.
+        pending_restores.each do |environment, (db_config, schema_path)|
+          SchemaPaths.restore_path(db_config, schema_path, data_targets.fetch(environment),
+            invoking_schema_path: invoking_schema_path, filename: schema_file_type) { schema_file }
+        end
 
         # TODO(pre-extraction): Extract per-environment restore and seed decisions from the prepare flow.
         restore_order.each do |environment, configs|
@@ -436,13 +452,13 @@ module DataMigrate
       end
     end
 
-    def self.validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_config, invoking_schema_path)
+    def self.validate_prepare_history_ownership!(snapshots, invoking_environment, invoking_schema_path, invoking_history)
       snapshots.each do |environment, (db_config, schema_path)|
         next if environment == invoking_environment
+        next if block_given? && !yield(environment)
 
-        history_path = SchemaPaths.shared_history_path(invoking_schema_path, schema_path, filename: schema_file_type)
+        history_path = SchemaPaths.shared_history_path(invoking_schema_path, schema_path, invoking_history, filename: schema_file_type)
         next unless history_path
-        next if initialized_for_prepare?(db_config) && (!invoking_config || initialized_for_prepare?(invoking_config))
 
         raise "Set DATA_SCHEMA to a separate path. #{history_path} is shared by " \
           "#{invoking_schema_path || 'the invoking snapshot'} and #{environment}/#{db_config.name} at #{schema_path}."
