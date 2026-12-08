@@ -13,10 +13,11 @@ module DataMigrate
       db_configs ||= ActiveRecord::Base.configurations.configs_for(env_name: environment)
       schema_config, schema_path = matching_schema(db_configs, data_db_config, format: format)
       explicit_path = ENV["DATA_SCHEMA"]
-      path = explicit_path || history_path(schema_path, filename: filename) || default_path.call
+      default_history_path = default_path.call
+      path = explicit_path || history_path(schema_path, filename: filename) || default_history_path
       validate_history_path!(path, schema_config || data_db_config, environment,
-        explicit: explicit_path, filename: filename, &default_path)
-      other_config, other_schema_path = conflicting_history_snapshot(path, schema_path, environment, filename: filename)
+        explicit: explicit_path, filename: filename) { default_history_path }
+      other_config, other_schema_path = conflicting_history_snapshot(path, schema_path, environment, default_history_path, filename: filename)
       if other_config
         raise "Set DATA_SCHEMA to a separate path. #{path} is shared by " \
           "#{schema_path || 'the invoking snapshot'} and #{other_config.env_name}/#{other_config.name} at #{other_schema_path}."
@@ -85,7 +86,7 @@ module DataMigrate
       default_path = yield
       return if same_file?(path, default_path) || !File.file?(path)
       return if ambiguous_history_path?(path, schema_config, environment, default_path, filename: filename)
-      return if conflicting_history_snapshot(path, schema_path, environment, filename: filename)
+      return if conflicting_history_snapshot(path, schema_path, environment, default_path, filename: filename)
 
       validate_no_schema_collision!(path)
       path
@@ -151,26 +152,25 @@ module DataMigrate
       ActiveRecord::Base.configurations.configs_for(env_name: environment, include_hidden: true).reject(&:replica?)
     end
 
-    def conflicting_history_snapshot(path, schema_path, environment, filename:)
+    def conflicting_history_snapshot(path, schema_path, environment, default_path, filename:)
+      root_history = same_file?(path, default_path)
       snapshot_configurations.group_by(&:env_name).each do |other_environment, configs|
         next if other_environment == environment
 
-        # A task-disabled alias must not hide the snapshot Rails can still restore.
-        eligible_configs, disabled_configs = configs.partition(&:database_tasks?)
-        other_target = DataMigrate::DatabaseTasks.data_database_config(other_environment, include_hidden: true)
-        other_config, other_schema_path = matching_schema(eligible_configs, other_target) do |db_config, format|
-          configured_path = configured_schema_dump_path(db_config, format)
-          configured_path if configured_path && File.file?(configured_path)
-        end
-        if other_schema_path && shared_history_path(schema_path, other_schema_path, path, filename: filename)
-          return [other_config, other_schema_path]
+        # Other databases can own adjacent history, while the root history belongs to the data target.
+        if root_history
+          other_target = DataMigrate::DatabaseTasks.data_database_config(other_environment, include_hidden: true)
+          next unless other_target
+
+          configs = configs.select { |config| same_database?(config, other_target) }
         end
 
-        disabled_conflict = matching_schema(disabled_configs, other_target) do |db_config, format|
-          configured_path = configured_schema_dump_path(db_config, format)
-          configured_path if configured_path && shared_history_path(schema_path, configured_path, path, filename: filename)
+        configs.each do |config|
+          other_schema_path = configured_schema_dump_path(config, schema_format_for(config))
+          next unless other_schema_path && File.file?(other_schema_path)
+
+          return [config, other_schema_path] if shared_history_path(schema_path, other_schema_path, path, filename: filename)
         end
-        return disabled_conflict if disabled_conflict
       end
       nil
     end

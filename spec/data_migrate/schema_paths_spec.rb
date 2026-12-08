@@ -156,4 +156,55 @@ describe DataMigrate::SchemaPaths do
       end
     end
   end
+
+  context "when test has a primary snapshot in a separate directory" do
+    let(:development_config) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
+        primary_config.configuration_hash.merge(schema_dump: "snapshots/development.sql"))
+    end
+    let(:test_primary) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary",
+        adapter: "sqlite3", database: File.join(@directory, "test.sqlite3"), schema_dump: "separate/test.sql")
+    end
+
+    before do
+      %w[snapshots separate].each { |directory| Dir.mkdir(File.join(@directory, directory)) }
+      File.write(File.join(@directory, "separate/test.sql"), "test primary snapshot")
+    end
+
+    it "checks an eligible alias even when the primary snapshot does not conflict" do
+      test_alias = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary_alias",
+        test_primary.configuration_hash.merge(schema_dump: "snapshots/alias.sql"))
+      File.write(File.join(@directory, "snapshots/alias.sql"), "test alias snapshot")
+      stub_database_configs(development_config, test_primary, test_alias)
+
+      expect do
+        schema_paths.dump_path(development_config, filename: filename) { default_path }
+      end.to raise_error(/DATA_SCHEMA.*shared.*test\/primary_alias/)
+    end
+
+    it "protects adjacent history for an excluded archive with its own database" do
+      archive = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "archive",
+        adapter: "sqlite3", database: File.join(@directory, "test_archive.sqlite3"),
+        schema_dump: "snapshots/archive.sql", database_tasks: false)
+      File.write(File.join(@directory, "snapshots/archive.sql"), "test archive snapshot")
+      stub_database_configs(development_config, test_primary, archive)
+
+      expect do
+        schema_paths.dump_path(development_config, filename: filename) { default_path }
+      end.to raise_error(/DATA_SCHEMA.*shared.*test\/archive/)
+    end
+  end
+
+  it "allows shared primary root history alongside a separate archive snapshot" do
+    test_primary = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary",
+      adapter: "sqlite3", database: File.join(@directory, "test.sqlite3"))
+    test_archive = ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "archive",
+      adapter: "sqlite3", database: File.join(@directory, "test_archive.sqlite3"), database_tasks: false)
+    File.write(File.join(@directory, "schema.rb"), "shared primary snapshot")
+    File.write(File.join(@directory, "archive_schema.rb"), "test archive snapshot")
+    stub_database_configs(primary_config, test_primary, test_archive)
+
+    expect(schema_paths.dump_path(primary_config, filename: filename) { default_path }).to eq(default_path)
+  end
 end
