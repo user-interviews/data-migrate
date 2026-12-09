@@ -32,7 +32,7 @@ describe DataMigrate::DatabaseTasks do
   describe "preparing multiple environments" do
     let(:invoking_environment) { "development" }
     let(:schema_versions) { [20200101000001, 20200101000003] }
-    let(:archive_version) { 20200101000002 }
+    let(:secondary_version) { 20200101000002 }
     let(:excluded_database_name) { nil }
     let(:exclusion_options) { {} }
 
@@ -57,9 +57,9 @@ describe DataMigrate::DatabaseTasks do
 
     before do
       primary_path = File.join(@directory, "migrate")
-      archive_path = File.join(@directory, "archive_migrate")
+      secondary_path = File.join(@directory, "secondary_migrate")
       data_path = File.join(@directory, "data")
-      [primary_path, archive_path, data_path].each { |path| Dir.mkdir(path) }
+      [primary_path, secondary_path, data_path].each { |path| Dir.mkdir(path) }
       File.write(File.join(primary_path, "20200101000001_prepare_records.rb"), <<~RUBY)
         class PrepareRecords < ActiveRecord::Migration[6.1]
           def change
@@ -89,19 +89,19 @@ describe DataMigrate::DatabaseTasks do
           end
         end
       RUBY
-      File.write(File.join(archive_path, "20200101000002_prepare_archive.rb"), <<~RUBY)
-        class PrepareArchive < ActiveRecord::Migration[6.1]
+      File.write(File.join(secondary_path, "20200101000002_create_secondary_records.rb"), <<~RUBY)
+        class CreateSecondaryRecords < ActiveRecord::Migration[6.1]
           def change
-            create_table :prepare_archives
+            create_table :secondary_records
           end
         end
       RUBY
 
       @db_configs = ["development", "test"].flat_map do |environment|
-        ["primary", "archive"].map do |name|
+        ["primary", "secondary"].map do |name|
           ActiveRecord::DatabaseConfigurations::HashConfig.new(environment, name,
             adapter: "sqlite3", database: File.join(@directory, "#{environment}_#{name}.sqlite3"),
-            migrations_paths: name == "primary" ? primary_path : archive_path,
+            migrations_paths: name == "primary" ? primary_path : secondary_path,
             **(name == excluded_database_name ? exclusion_options : {}))
         end
       end
@@ -130,7 +130,7 @@ describe DataMigrate::DatabaseTasks do
     def expect_prepared(environment)
       ActiveRecord::Base.configurations.configs_for(env_name: environment).each do |db_config|
         subject.with_temporary_connection(db_config) do
-          expected_versions = db_config.name == "primary" ? schema_versions : [archive_version]
+          expected_versions = db_config.name == "primary" ? schema_versions : [secondary_version]
           expect(DataMigrate::RailsHelper.schema_migration.normalized_versions.map(&:to_i)).to match_array(expected_versions)
           if db_config.name == "primary"
             expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
@@ -143,7 +143,7 @@ describe DataMigrate::DatabaseTasks do
     end
 
     it "migrates schema and data in order in both environments before dumping only development" do
-      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
+      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "secondary" }
       ActiveRecord::Base.establish_connection(entry_config)
       expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:dump_schema).with(anything, anything).twice.and_wrap_original do |method, *args|
         expect_prepared("development")
@@ -159,21 +159,21 @@ describe DataMigrate::DatabaseTasks do
       subject.prepare_all_with_data
 
       expect(File.read(File.join(@directory, "schema.rb"))).to include("prepare_records")
-      expect(File.read(File.join(@directory, "archive_schema.rb"))).to include("prepare_archives")
+      expect(File.read(File.join(@directory, "secondary_schema.rb"))).to include("secondary_records")
       expect(File.read(File.join(@directory, "data_schema.rb"))).to include("2020_01_01_000003")
       expect(ActiveRecord::Base.connection_db_config).to eq(entry_config)
     end
 
-    it "applies a pending test archive migration when development is already current" do
+    it "applies a pending schema migration on the secondary test database when development is already current" do
       subject.migrate_with_data
       subject.migrate_with_data(environment: "test")
-      test_archive = @db_configs.find { |config| config.env_name == "test" && config.name == "archive" }
-      subject.with_temporary_connection(test_archive) do |connection|
-        connection.drop_table(:prepare_archives)
+      test_secondary = @db_configs.find { |config| config.env_name == "test" && config.name == "secondary" }
+      subject.with_temporary_connection(test_secondary) do |connection|
+        connection.drop_table(:secondary_records)
         connection.execute("DELETE FROM schema_migrations")
       end
 
-      expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:migrate).with(archive_version).once.and_call_original
+      expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:migrate).with(secondary_version).once.and_call_original
       expect(DataMigrate::DataMigrator).not_to receive(:run)
 
       subject.prepare_all_with_data
@@ -183,7 +183,7 @@ describe DataMigrate::DatabaseTasks do
     end
 
     it "discovers, runs, and dumps data migrations from the configured database" do
-      data_db_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
+      data_db_config = @db_configs.find { |config| config.env_name == "development" && config.name == "secondary" }
       DataMigrate.config.db_configuration = data_db_config.configuration_hash
       File.delete(File.join(@directory, "migrate", "20200101000003_prepare_stage.rb"))
 
@@ -295,8 +295,8 @@ describe DataMigrate::DatabaseTasks do
 
     [
       ["task-disabled primary", "primary", { database_tasks: false }],
-      ["task-disabled secondary", "archive", { database_tasks: false }],
-      ["replica secondary", "archive", { replica: true }]
+      ["task-disabled secondary", "secondary", { database_tasks: false }],
+      ["replica secondary", "secondary", { replica: true }]
     ].each do |description, database_name, options|
       context "with a #{description}" do
         let(:excluded_database_name) { database_name }
@@ -385,7 +385,7 @@ describe DataMigrate::DatabaseTasks do
     end
 
     it "does not dump after a migration failure and restores the entry connection" do
-      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "archive" }
+      entry_config = @db_configs.find { |config| config.env_name == "development" && config.name == "secondary" }
       ActiveRecord::Base.establish_connection(entry_config)
       allow(DataMigrate::DataMigrator).to receive(:run).and_wrap_original do |method, *args|
         raise "test migration failed" if ActiveRecord::Base.connection_db_config.env_name == "test"
@@ -679,8 +679,8 @@ describe DataMigrate::DatabaseTasks do
         let(:endpoint) { { adapter: "postgresql", host: "db", port: 5432, database: "app", username: "app" } }
         let(:primary_options) { endpoint.merge(schema_search_path: "public", pool: 12, sslmode: "require") }
         let(:primary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", primary_options) }
-        let(:secondary_structure_path) { "spec/db/archive/structure.sql" }
-        let(:secondary_data_schema_path) { "spec/db/archive/data_schema.rb" }
+        let(:secondary_structure_path) { "spec/db/secondary/structure.sql" }
+        let(:secondary_data_schema_path) { "spec/db/secondary/data_schema.rb" }
 
         before do
           allow(subject).to receive(:schema_format_for).with(primary_db_config).and_return(:ruby)
@@ -780,7 +780,7 @@ describe DataMigrate::DatabaseTasks do
 
         [
           { database: "elsewhere" }, { host: "other" }, { username: "other" },
-          { schema_search_path: "archive" }, { variables: { search_path: "archive" } }
+          { schema_search_path: "other_schema" }, { variables: { search_path: "other_schema" } }
         ].each do |difference|
           it "skips history when #{difference.keys.first} changes the destination or schema" do
             DataMigrate.config.db_configuration = primary_options.merge(difference)
@@ -792,8 +792,8 @@ describe DataMigrate::DatabaseTasks do
         end
 
         [
-          { service: "routed" }, { host: "one,two" }, { options: "-c search_path=archive" },
-          { target_session_attrs: "read-write" }, { variables: { '"search_path"' => "archive" } }
+          { service: "routed" }, { host: "one,two" }, { options: "-c search_path=other_schema" },
+          { target_session_attrs: "read-write" }, { variables: { '"search_path"' => "other_schema" } }
         ].each do |routing|
           context "with opaque PostgreSQL routing or session settings (#{routing.keys.first})" do
             let(:primary_options) { endpoint.merge(routing) }
