@@ -238,10 +238,12 @@ module DataMigrate
         :pool, :min_connections, :max_connections, :checkout_timeout, :idle_timeout, :reaping_frequency,
         :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks, :replica
       )
-      # Connections to the same PostgreSQL database can use different client settings.
+      # The Rails primary and a data migration override can share a snapshot while using different client settings.
+      # Ignore the TLS mode and CA path only for snapshot matching. libpq still gets each config's TLS policy.
       if db_config.adapter == "postgresql"
         return options.except(
-          :encoding, :prepared_statements, :application_name, :advisory_locks, :connect_timeout, :statement_limit, :sslmode
+          :encoding, :prepared_statements, :application_name, :advisory_locks, :connect_timeout, :statement_limit,
+          :sslmode, :sslrootcert
         )
       end
       return options unless db_config.adapter == "sqlite3"

@@ -245,7 +245,8 @@ describe DataMigrate::SchemaPaths do
       advisory_locks: false,
       connect_timeout: 5,
       statement_limit: 200,
-      sslmode: "require"
+      sslmode: "require",
+      sslrootcert: "/certs/ca.pem"
     }.each do |option, value|
       context "when the override omits #{option}" do
         let(:client_options) { { option => value } }
