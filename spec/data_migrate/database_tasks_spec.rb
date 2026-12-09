@@ -686,6 +686,34 @@ describe DataMigrate::DatabaseTasks do
           end
         end
 
+        context "when the override omits the PostgreSQL port" do
+          around do |example|
+            previous = ENV.delete("PGPORT")
+            example.run
+          ensure
+            ENV["PGPORT"] = previous
+          end
+
+          before do
+            DataMigrate.config.db_configuration = primary_options.except(:port)
+          end
+
+          [5432, 5433].each do |default_port|
+            it "compares the primary port with libpq's default of #{default_port}" do
+              defaults = [{ keyword: "port", compiled: default_port.to_s }]
+              stub_const("PG::Connection", double(conndefaults: defaults))
+
+              subject.prepare_all_with_data
+
+              if default_port == endpoint[:port]
+                expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+              else
+                expect(subject).not_to have_received(:load)
+              end
+            end
+          end
+        end
+
         it "restores adjacent history across client settings" do
           subject.prepare_all_with_data
 

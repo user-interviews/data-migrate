@@ -378,7 +378,8 @@ module DataMigrate
 
       host = config[:host] || ENV["PGHOST"]
       address = config[:hostaddr] || ENV["PGHOSTADDR"]
-      port = config[:port] || ENV["PGPORT"]
+      port = config[:port].presence || ENV["PGPORT"].presence
+      port ||= ::PG::Connection.conndefaults.find { |option| option[:keyword] == "port" }.fetch(:compiled)
       return if [host, address, port].any? { |value| value.is_a?(Array) || value.to_s.include?(",") }
 
       variables = (config[:variables] || {}).stringify_keys.transform_keys(&:downcase)
