@@ -357,7 +357,7 @@ module DataMigrate
     def self.same_data_destination?(target, db_config, named_alias)
       exact_match = target.configuration_hash == db_config.configuration_hash
       unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
-        return exact_match unless named_alias
+        return exact_match if !named_alias || %w[mysql2 trilogy].include?(target.adapter)
 
         return exact_match && target.adapter == "sqlite3" && File.file?(File.expand_path(target.database.to_s, Rails.root))
       end

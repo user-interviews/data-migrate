@@ -657,6 +657,24 @@ describe DataMigrate::DatabaseTasks do
         allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
       end
 
+      %w[mysql2 trilogy].each do |adapter|
+        context "with identical #{adapter} configurations sharing a snapshot" do
+          let(:options) { { adapter: adapter, database: "shared", schema_dump: "schema.rb" } }
+          let(:primary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", options) }
+          let(:secondary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "secondary", options) }
+
+          it "restores history when the first alias initializes the database" do
+            DataMigrate.config.db_configuration = :secondary
+            allow(ActiveRecord::Tasks::DatabaseTasks).to receive(:schema_dump_path).and_return(primary_structure_path)
+            allow(subject).to receive(:database_initialized?).and_return(false, true)
+
+            subject.prepare_all_with_data
+
+            expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+          end
+        end
+      end
+
       context "when restoring PostgreSQL history" do
         let(:endpoint) { { adapter: "postgresql", host: "db", port: 5432, database: "app", username: "app" } }
         let(:primary_options) { endpoint.merge(schema_search_path: "public", pool: 12, sslmode: "require") }
