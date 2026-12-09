@@ -632,6 +632,84 @@ describe DataMigrate::DatabaseTasks do
         allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
       end
 
+      context "when restoring PostgreSQL history" do
+        let(:endpoint) { { adapter: "postgresql", host: "db", port: 5432, database: "app", username: "app" } }
+        let(:primary_options) { endpoint.merge(schema_search_path: "public", pool: 12, sslmode: "require") }
+        let(:primary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", primary_options) }
+        let(:secondary_structure_path) { "spec/db/archive/structure.sql" }
+        let(:secondary_data_schema_path) { "spec/db/archive/data_schema.rb" }
+
+        before do
+          allow(subject).to receive(:schema_format_for).with(primary_db_config).and_return(:ruby)
+          allow(subject).to receive(:schema_format_for).with(secondary_db_config).and_return(:sql)
+          allow(File).to receive(:exist?).with(secondary_data_schema_path).and_return(true)
+          DataMigrate.config.db_configuration = endpoint.merge(port: "5432", schema_search_path: "public",
+            application_name: "migrator", prepared_statements: false, statement_limit: 50)
+        end
+
+        it "restores adjacent history across client settings" do
+          subject.prepare_all_with_data
+
+          expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+        end
+
+        it "restores the explicit history across client settings" do
+          previous, ENV["DATA_SCHEMA"] = ENV["DATA_SCHEMA"], "custom/history.rb"
+          allow(File).to receive(:exist?).with("custom/history.rb").and_return(true)
+
+          subject.prepare_all_with_data
+
+          expect(subject).to have_received(:load).once.with("custom/history.rb")
+        ensure
+          ENV["DATA_SCHEMA"] = previous
+        end
+
+        [
+          { database: "elsewhere" }, { host: "other" }, { username: "other" },
+          { schema_search_path: "archive" }, { variables: { search_path: "archive" } }
+        ].each do |difference|
+          it "skips history when #{difference.keys.first} changes the destination or schema" do
+            DataMigrate.config.db_configuration = primary_options.merge(difference)
+
+            subject.prepare_all_with_data
+
+            expect(subject).not_to have_received(:load)
+          end
+        end
+
+        [
+          { service: "routed" }, { host: "one,two" }, { options: "-c search_path=archive" },
+          { target_session_attrs: "read-write" }, { variables: { '"search_path"' => "archive" } }
+        ].each do |routing|
+          context "with opaque PostgreSQL routing or session settings (#{routing.keys.first})" do
+            let(:primary_options) { endpoint.merge(routing) }
+
+            it "requires an exact match" do
+              DataMigrate.config.db_configuration = primary_options.merge(pool: 9)
+              subject.prepare_all_with_data
+              expect(subject).not_to have_received(:load)
+
+              DataMigrate.config.db_configuration = primary_options
+              subject.prepare_all_with_data
+              expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+            end
+          end
+        end
+
+        context "when Rails names two configurations for the same destination" do
+          let(:secondary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "secondary", primary_options) }
+
+          it "restores only the snapshot for the resolved name" do
+            DataMigrate.config.db_configuration = :secondary
+
+            subject.prepare_all_with_data
+
+            expect(subject).to have_received(:load).once.with(secondary_data_schema_path)
+            expect(subject).not_to have_received(:load).with(primary_data_schema_path)
+          end
+        end
+      end
+
       it "initializes current databases and only loads data schema for the primary database" do
         subject.prepare_all_with_data
 

@@ -327,14 +327,45 @@ module DataMigrate
         nil
       )
 
-      data_db_config = data_database_config(db_config.env_name)
-      return unless data_db_config&.configuration_hash == db_config.configuration_hash
+      return unless data_history_target?(db_config)
 
       data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
       return unless File.exist?(data_schema_path)
 
       # The data schema is Ruby even when the Rails schema is SQL.
       load(data_schema_path)
+    end
+
+    def self.data_history_target?(db_config)
+      target = data_database_config(db_config.env_name)
+      return false unless target
+
+      return target == db_config if ActiveRecord::Base.configurations.configurations.include?(target)
+      return true if target.configuration_hash == db_config.configuration_hash
+      return false unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
+
+      # Different pools, TLS policies, and other client settings can use the same migration history.
+      destination = postgresql_history_destination(target.configuration_hash)
+      destination && destination == postgresql_history_destination(db_config.configuration_hash)
+    end
+
+    def self.postgresql_history_destination(config)
+      database = config[:database] || config[:dbname]
+      return if database.blank? || database.to_s.match?(%r{=|://})
+      return if config[:service] || ENV["PGSERVICE"] || config[:options] || ENV["PGOPTIONS"]
+      return if config[:target_session_attrs] || ENV["PGTARGETSESSIONATTRS"] || config[:load_balance_hosts] || ENV["PGLOADBALANCEHOSTS"]
+
+      host = config[:host] || ENV["PGHOST"]
+      address = config[:hostaddr] || ENV["PGHOSTADDR"]
+      port = config[:port] || ENV["PGPORT"]
+      return if [host, address, port].any? { |value| value.is_a?(Array) || value.to_s.include?(",") }
+
+      variables = (config[:variables] || {}).stringify_keys.transform_keys(&:downcase)
+      return unless variables.keys.all? { |name| name.match?(/\A[\w.]+\z/) }
+
+      user = config[:username] || config[:user] || ENV["PGUSER"]
+      search_path = config[:schema_search_path] || config[:schema_order]
+      [database, host, address, port.to_s, user, search_path, variables.slice("search_path", "role", "session_authorization")]
     end
 
     def self.seeds?(db_config)
@@ -354,6 +385,8 @@ module DataMigrate
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,
+      :data_history_target?,
+      :postgresql_history_destination,
       :seeds?,
       :schema_format_for
 
