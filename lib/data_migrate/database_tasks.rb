@@ -359,7 +359,7 @@ module DataMigrate
       unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
         return exact_match unless named_alias
 
-        return exact_match && target.adapter == "sqlite3" && File.file?(target.database.to_s)
+        return exact_match && target.adapter == "sqlite3" && File.file?(File.expand_path(target.database.to_s, Rails.root))
       end
 
       # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.

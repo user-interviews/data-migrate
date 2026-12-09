@@ -212,7 +212,8 @@ describe DataMigrate::DatabaseTasks do
     end
 
     it "restores history once when a named alias shares the freshly loaded snapshot" do
-      options = { adapter: "sqlite3", database: File.join(@directory, "shared.sqlite3"), schema_dump: "shared.rb" }
+      allow(Rails).to receive(:root).and_return(Pathname.new(@directory))
+      options = { adapter: "sqlite3", database: "shared.sqlite3", schema_dump: "shared.rb" }
       configs = %w[primary secondary].map do |name|
         ActiveRecord::DatabaseConfigurations::HashConfig.new(invoking_environment, name, options)
       end
