@@ -341,12 +341,21 @@ module DataMigrate
       return false unless target
 
       return target == db_config if ActiveRecord::Base.configurations.configurations.include?(target)
+      if target.adapter == "postgresql" && db_config.adapter == "postgresql"
+        # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
+        return false unless postgresql_role_order(target) == postgresql_role_order(db_config)
+      end
       return true if target.configuration_hash == db_config.configuration_hash
       return false unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
 
       # Different pools, TLS policies, and other client settings can use the same migration history.
       destination = postgresql_history_destination(target.configuration_hash)
       destination && destination == postgresql_history_destination(db_config.configuration_hash)
+    end
+
+    def self.postgresql_role_order(db_config)
+      variables = db_config.configuration_hash[:variables] || {}
+      variables.keys.map { |key| key.to_s.downcase } & %w[role session_authorization]
     end
 
     def self.postgresql_history_destination(config)
@@ -386,6 +395,7 @@ module DataMigrate
       :database_initialized?,
       :load_schema_for,
       :data_history_target?,
+      :postgresql_role_order,
       :postgresql_history_destination,
       :seeds?,
       :schema_format_for

@@ -647,6 +647,21 @@ describe DataMigrate::DatabaseTasks do
             application_name: "migrator", prepared_statements: false, statement_limit: 50)
         end
 
+        context "when session authorization and role are applied in opposite orders" do
+          let(:primary_options) { endpoint.merge(variables: { session_authorization: "owner", role: "writer" }) }
+
+          [{}, { pool: 7 }].each do |settings|
+            it "skips history with override settings #{settings.inspect}" do
+              DataMigrate.config.db_configuration = primary_options.merge(settings,
+                variables: { role: "writer", session_authorization: "owner" })
+
+              subject.prepare_all_with_data
+
+              expect(subject).not_to have_received(:load)
+            end
+          end
+        end
+
         it "restores adjacent history across client settings" do
           subject.prepare_all_with_data
 
