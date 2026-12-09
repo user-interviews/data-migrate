@@ -373,7 +373,7 @@ module DataMigrate
 
     def self.postgresql_role_order(db_config)
       variables = db_config.configuration_hash[:variables] || {}
-      variables.keys.map { |key| key.to_s.downcase } & %w[role session_authorization]
+      variables.compact.keys.map { |key| key.to_s.downcase } & %w[role session_authorization]
     end
 
     def self.postgresql_history_destination(config)
@@ -388,7 +388,7 @@ module DataMigrate
       port ||= ::PG::Connection.conndefaults.find { |option| option[:keyword] == "port" }.fetch(:compiled)
       return if [host, address, port].any? { |value| value.is_a?(Array) || value.to_s.include?(",") }
 
-      variables = (config[:variables] || {}).stringify_keys.transform_keys(&:downcase)
+      variables = (config[:variables] || {}).stringify_keys.compact.transform_keys(&:downcase)
       return unless variables.keys.all? { |name| name.match?(/\A[\w.]+\z/) }
 
       user = config[:username] || config[:user] || ENV["PGUSER"]

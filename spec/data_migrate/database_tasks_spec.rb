@@ -686,6 +686,18 @@ describe DataMigrate::DatabaseTasks do
           end
         end
 
+        context "when Rails skips a nil role setting" do
+          let(:primary_options) { endpoint.merge(variables: { session_authorization: "owner", role: nil }) }
+
+          it "restores history across reordered or omitted nil settings" do
+            [{ role: nil, session_authorization: "owner" }, { session_authorization: "owner" }].each do |variables|
+              DataMigrate.config.db_configuration = endpoint.merge(variables: variables, pool: 7)
+              expect(subject).to receive(:load).with(primary_data_schema_path).once
+              subject.prepare_all_with_data
+            end
+          end
+        end
+
         context "when the override omits the PostgreSQL port" do
           around do |example|
             previous = ENV.delete("PGPORT")
