@@ -327,7 +327,7 @@ module DataMigrate
         nil
       )
 
-      return unless data_history_target?(db_config)
+      return unless data_history_target?(db_config, schema_path)
 
       data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
       return unless File.exist?(data_schema_path)
@@ -336,17 +336,29 @@ module DataMigrate
       load(data_schema_path)
     end
 
-    def self.data_history_target?(db_config)
+    def self.data_history_target?(db_config, schema_path)
       target = data_database_config(db_config.env_name)
       return false unless target
 
-      return target == db_config if ActiveRecord::Base.configurations.configurations.include?(target)
-      if target.adapter == "postgresql" && db_config.adapter == "postgresql"
-        # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
-        return false unless postgresql_role_order(target) == postgresql_role_order(db_config)
+      return true if target == db_config
+      named_alias = ActiveRecord::Base.configurations.configurations.include?(target)
+      if named_alias
+        return false unless DataMigrate.config.db_configuration && target.env_name == db_config.env_name && target.database_tasks?
+        # The first alias to load the shared snapshot initializes the database for both names.
+        target_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(target, schema_format_for(target))
+        return false unless target_path && File.identical?(schema_path, target_path)
       end
-      return true if target.configuration_hash == db_config.configuration_hash
-      return false unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
+
+      exact_match = target.configuration_hash == db_config.configuration_hash
+      unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
+        return exact_match unless named_alias
+
+        return exact_match && target.adapter == "sqlite3" && File.file?(target.database.to_s)
+      end
+
+      # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
+      return false unless postgresql_role_order(target) == postgresql_role_order(db_config)
+      return true if exact_match && !named_alias
 
       # Different pools, TLS policies, and other client settings can use the same migration history.
       destination = postgresql_history_destination(target.configuration_hash)

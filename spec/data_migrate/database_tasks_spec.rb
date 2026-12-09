@@ -211,6 +211,30 @@ describe DataMigrate::DatabaseTasks do
       expect(ActiveRecord::Base.connection_db_config.env_name).to eq("development")
     end
 
+    it "restores history once when a named alias shares the freshly loaded snapshot" do
+      options = { adapter: "sqlite3", database: File.join(@directory, "shared.sqlite3"), schema_dump: "shared.rb" }
+      configs = %w[primary secondary].map do |name|
+        ActiveRecord::DatabaseConfigurations::HashConfig.new(invoking_environment, name, options)
+      end
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new(invoking_environment))
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new(configs))
+      ActiveRecord::Base.establish_connection(configs.first)
+      DataMigrate.config.db_configuration = :secondary
+      DataMigrate.config.data_migrations_path = [File.join(@directory, "data")]
+      File.write(File.join(@directory, "shared.rb"), "ActiveRecord::Schema[7.0].define(version: #{schema_versions.last}) {}")
+      File.write(File.join(@directory, "data_schema.rb"), "DataMigrate::Data.define(version: #{schema_versions.last})")
+      expect(DataMigrate::DataMigrator).not_to receive(:run)
+
+      Rake.with_application do
+        Rake::Task.define_task("environment")
+        load File.expand_path("../../tasks/databases.rake", __dir__)
+        2.times { Rake::Task["db:prepare:with_data"].tap(&:reenable).invoke }
+      end
+
+      expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
+      expect(subject).to have_received(:load_seed).once
+    end
+
     it "keeps ordinary migration scoped to development" do
       subject.migrate_with_data
 
