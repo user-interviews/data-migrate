@@ -173,6 +173,9 @@ describe DataMigrate::DatabaseTasks do
         connection.execute("DELETE FROM schema_migrations")
       end
 
+      expect(ActiveRecord::Tasks::DatabaseTasks).to receive(:migrate).with(archive_version).once.and_call_original
+      expect(DataMigrate::DataMigrator).not_to receive(:run)
+
       subject.prepare_all_with_data
 
       expect_prepared("development")

@@ -196,13 +196,12 @@ module DataMigrate
       ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
 
       schema_mapped_versions = Hash.new { |h, k| h[k] = [] }
+      target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
       with_temporary_pool_for_each(env: environment) do |pool|
         # Migration contexts moved from connections to pools in Rails 7.2.
         context = pool.respond_to?(:migration_context) ? pool.migration_context : pool.connection.migration_context
-        versions_to_run = context.migrations.map(&:version) - context.get_all_versions
-        target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
-        versions_to_run.each do |version|
+        context.pending_migration_versions.each do |version|
           next if target_version && target_version != version
 
           schema_mapped_versions[version] << pool.db_config
