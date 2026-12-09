@@ -238,7 +238,13 @@ describe DataMigrate::SchemaPaths do
       expect(schema_paths.dump_path(primary_config, filename: filename) { default_path }).to eq(adjacent_history)
     end
 
-    { encoding: "unicode", prepared_statements: false, application_name: "web" }.each do |option, value|
+    {
+      encoding: "unicode",
+      prepared_statements: false,
+      application_name: "web",
+      advisory_locks: false,
+      connect_timeout: 5
+    }.each do |option, value|
       context "when the override omits #{option}" do
         let(:client_options) { { option => value } }
         let(:data_target) do

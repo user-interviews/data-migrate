@@ -239,7 +239,9 @@ module DataMigrate
         :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks, :replica
       )
       # Connections to the same PostgreSQL database can use different client settings.
-      return options.except(:encoding, :prepared_statements, :application_name) if db_config.adapter == "postgresql"
+      if db_config.adapter == "postgresql"
+        return options.except(:encoding, :prepared_statements, :application_name, :advisory_locks, :connect_timeout)
+      end
       return options unless db_config.adapter == "sqlite3"
 
       options.delete(:timeout)
