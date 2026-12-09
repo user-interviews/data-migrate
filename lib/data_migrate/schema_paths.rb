@@ -240,7 +240,9 @@ module DataMigrate
       )
       # Connections to the same PostgreSQL database can use different client settings.
       if db_config.adapter == "postgresql"
-        return options.except(:encoding, :prepared_statements, :application_name, :advisory_locks, :connect_timeout)
+        return options.except(
+          :encoding, :prepared_statements, :application_name, :advisory_locks, :connect_timeout, :statement_limit
+        )
       end
       return options unless db_config.adapter == "sqlite3"
 

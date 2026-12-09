@@ -243,7 +243,8 @@ describe DataMigrate::SchemaPaths do
       prepared_statements: false,
       application_name: "web",
       advisory_locks: false,
-      connect_timeout: 5
+      connect_timeout: 5,
+      statement_limit: 200
     }.each do |option, value|
       context "when the override omits #{option}" do
         let(:client_options) { { option => value } }
