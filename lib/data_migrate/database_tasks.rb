@@ -327,7 +327,8 @@ module DataMigrate
         nil
       )
 
-      return unless data_history_target?(db_config, schema_path)
+      schema_path = data_target_schema_path(db_config, schema_path)
+      return unless schema_path
 
       data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
       return unless File.exist?(data_schema_path)
@@ -336,19 +337,24 @@ module DataMigrate
       load(data_schema_path)
     end
 
-    def self.data_history_target?(db_config, schema_path)
+    def self.data_target_schema_path(db_config, schema_path)
       target = data_database_config(db_config.env_name)
-      return false unless target
+      return unless target
+      return schema_path if target == db_config
 
-      return true if target == db_config
       named_alias = ActiveRecord::Base.configurations.configurations.include?(target)
       if named_alias
-        return false unless DataMigrate.config.db_configuration && target.env_name == db_config.env_name && target.database_tasks?
+        return unless DataMigrate.config.db_configuration && target.env_name == db_config.env_name && target.database_tasks?
         # The first alias to load the shared snapshot initializes the database for both names.
         target_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(target, schema_format_for(target))
-        return false unless target_path && File.identical?(schema_path, target_path)
+        return unless target_path && File.identical?(schema_path, target_path)
+        schema_path = target_path
       end
 
+      schema_path if same_data_destination?(target, db_config, named_alias)
+    end
+
+    def self.same_data_destination?(target, db_config, named_alias)
       exact_match = target.configuration_hash == db_config.configuration_hash
       unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
         return exact_match unless named_alias
@@ -407,7 +413,8 @@ module DataMigrate
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,
-      :data_history_target?,
+      :data_target_schema_path,
+      :same_data_destination?,
       :postgresql_role_order,
       :postgresql_history_destination,
       :seeds?,

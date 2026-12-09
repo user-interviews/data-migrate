@@ -782,6 +782,17 @@ describe DataMigrate::DatabaseTasks do
         context "when Rails names two configurations for the same destination" do
           let(:secondary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "secondary", primary_options) }
 
+          it "reads the named target's adjacent history when the schema paths link to the same snapshot" do
+            DataMigrate.config.db_configuration = :secondary
+            allow(File).to receive(:identical?).with(primary_structure_path, secondary_structure_path).and_return(true)
+            allow(subject).to receive(:database_initialized?).and_return(false, true)
+
+            subject.prepare_all_with_data
+
+            expect(subject).to have_received(:load).once.with(secondary_data_schema_path)
+            expect(subject).not_to have_received(:load).with(primary_data_schema_path)
+          end
+
           it "restores only the snapshot for the resolved name" do
             DataMigrate.config.db_configuration = :secondary
 
