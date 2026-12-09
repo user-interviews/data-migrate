@@ -714,6 +714,22 @@ describe DataMigrate::DatabaseTasks do
           end
         end
 
+        it "restores history when PGOPTIONS is empty" do
+          previous, ENV["PGOPTIONS"] = ENV["PGOPTIONS"], ""
+          subject.prepare_all_with_data
+
+          expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+        ensure
+          ENV["PGOPTIONS"] = previous
+        end
+
+        it "restores history when the override has empty PostgreSQL options" do
+          DataMigrate.config.db_configuration = DataMigrate.config.db_configuration.merge(options: "")
+          subject.prepare_all_with_data
+
+          expect(subject).to have_received(:load).once.with(primary_data_schema_path)
+        end
+
         it "restores adjacent history across client settings" do
           subject.prepare_all_with_data
 

@@ -373,7 +373,7 @@ module DataMigrate
     def self.postgresql_history_destination(config)
       database = config[:database] || config[:dbname]
       return if database.blank? || database.to_s.match?(%r{=|://})
-      return if config[:service] || ENV["PGSERVICE"] || config[:options] || ENV["PGOPTIONS"]
+      return if config[:service] || ENV["PGSERVICE"] || config[:options].present? || ENV["PGOPTIONS"].present?
       return if config[:target_session_attrs] || ENV["PGTARGETSESSIONATTRS"] || config[:load_balance_hosts] || ENV["PGLOADBALANCEHOSTS"]
 
       host = config[:host] || ENV["PGHOST"]
