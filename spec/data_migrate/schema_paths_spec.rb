@@ -209,17 +209,13 @@ describe DataMigrate::SchemaPaths do
   end
 
   context "with PostgreSQL snapshots" do
+    let(:client_options) { {} }
     let(:primary_config) do
       ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
-        adapter: "postgresql", database: "primary", encoding: "unicode", schema_dump: "snapshots/primary.sql")
+        adapter: "postgresql", database: "primary", schema_dump: "snapshots/primary.sql", **client_options)
     end
     let(:primary_schema) { File.join(@directory, "snapshots/primary.sql") }
     let(:adjacent_history) { File.join(@directory, "snapshots", filename) }
-    let(:data_target) do
-      ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
-        primary_config.configuration_hash.except(:encoding))
-    end
-
     before { Dir.mkdir(File.dirname(primary_schema)) }
 
     it "protects the adjacent history of a replica snapshot for a different database" do
@@ -242,18 +238,28 @@ describe DataMigrate::SchemaPaths do
       expect(schema_paths.dump_path(primary_config, filename: filename) { default_path }).to eq(adjacent_history)
     end
 
-    it "pairs the default history with the primary when the override omits client encoding" do
-      expect(schema_paths.dump_path(data_target, filename: filename) { default_path }).to eq(adjacent_history)
-    end
+    { encoding: "unicode", prepared_statements: false, application_name: "web" }.each do |option, value|
+      context "when the override omits #{option}" do
+        let(:client_options) { { option => value } }
+        let(:data_target) do
+          ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
+            primary_config.configuration_hash.except(option))
+        end
 
-    it "restores explicit history for a target that omits client encoding" do
-      File.write(adjacent_history, "data history")
-      ENV["DATA_SCHEMA"] = adjacent_history
+        it "pairs default history with the primary" do
+          expect(schema_paths.dump_path(data_target, filename: filename) { default_path }).to eq(adjacent_history)
+        end
 
-      history = schema_paths.restore_path(primary_config, primary_schema, data_target,
-        invoking_schema_path: primary_schema, filename: filename) { default_path }
+        it "restores explicit history for the same database" do
+          File.write(adjacent_history, "data history")
+          ENV["DATA_SCHEMA"] = adjacent_history
 
-      expect(history).to eq(adjacent_history)
+          history = schema_paths.restore_path(primary_config, primary_schema, data_target,
+            invoking_schema_path: primary_schema, filename: filename) { default_path }
+
+          expect(history).to eq(adjacent_history)
+        end
+      end
     end
   end
 end

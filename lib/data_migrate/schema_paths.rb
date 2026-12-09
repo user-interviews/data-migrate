@@ -238,8 +238,8 @@ module DataMigrate
         :pool, :min_connections, :max_connections, :checkout_timeout, :idle_timeout, :reaping_frequency,
         :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks, :replica
       )
-      # PostgreSQL applies client encoding after connecting to the selected database.
-      options.delete(:encoding) if db_config.adapter == "postgresql"
+      # Connections to the same PostgreSQL database can use different client settings.
+      return options.except(:encoding, :prepared_statements, :application_name) if db_config.adapter == "postgresql"
       return options unless db_config.adapter == "sqlite3"
 
       options.delete(:timeout)
