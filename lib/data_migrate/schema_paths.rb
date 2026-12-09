@@ -149,7 +149,7 @@ module DataMigrate
     private
 
     def snapshot_configurations(environment = nil)
-      ActiveRecord::Base.configurations.configs_for(env_name: environment, include_hidden: true).reject(&:replica?)
+      ActiveRecord::Base.configurations.configs_for(env_name: environment, include_hidden: true)
     end
 
     def conflicting_history_snapshot(path, schema_path, environment, default_path, filename:)
@@ -223,7 +223,7 @@ module DataMigrate
 
       db_dir = ActiveRecord::Tasks::DatabaseTasks.db_dir
       path = File.dirname(filename) == db_dir ? filename : File.join(db_dir, filename)
-      # Task-disabled databases can still own snapshots left on disk.
+      # Configurations excluded from tasks can still own snapshots left on disk.
       path if db_config.database_tasks? || File.file?(path)
     end
 
@@ -236,8 +236,10 @@ module DataMigrate
     def database_connection_options(db_config)
       options = db_config.configuration_hash.except(
         :pool, :min_connections, :max_connections, :checkout_timeout, :idle_timeout, :reaping_frequency,
-        :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks
+        :migrations_paths, :schema_cache_path, :schema_dump, :schema_format, :seeds, :database_tasks, :replica
       )
+      # PostgreSQL applies client encoding after connecting to the selected database.
+      options.delete(:encoding) if db_config.adapter == "postgresql"
       return options unless db_config.adapter == "sqlite3"
 
       options.delete(:timeout)

@@ -207,4 +207,53 @@ describe DataMigrate::SchemaPaths do
 
     expect(schema_paths.dump_path(primary_config, filename: filename) { default_path }).to eq(default_path)
   end
+
+  context "with PostgreSQL snapshots" do
+    let(:primary_config) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
+        adapter: "postgresql", database: "primary", encoding: "unicode", schema_dump: "snapshots/primary.sql")
+    end
+    let(:primary_schema) { File.join(@directory, "snapshots/primary.sql") }
+    let(:adjacent_history) { File.join(@directory, "snapshots", filename) }
+    let(:data_target) do
+      ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "primary",
+        primary_config.configuration_hash.except(:encoding))
+    end
+
+    before { Dir.mkdir(File.dirname(primary_schema)) }
+
+    it "protects the adjacent history of a replica snapshot for a different database" do
+      replica = ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "archive",
+        adapter: "postgresql", database: "archive", replica: true, schema_dump: "snapshots/archive.sql")
+      File.write(File.join(@directory, "snapshots/archive.sql"), "replica snapshot")
+      stub_database_configs(primary_config, replica)
+
+      expect do
+        schema_paths.dump_path(primary_config, filename: filename) { default_path }
+      end.to raise_error(/DATA_SCHEMA.*another database snapshot/)
+    end
+
+    it "allows the paired history when a replica config is an alias for the same database" do
+      replica = ActiveRecord::DatabaseConfigurations::HashConfig.new("development", "replica",
+        primary_config.configuration_hash.merge(replica: true, schema_dump: "snapshots/replica.sql"))
+      File.write(File.join(@directory, "snapshots/replica.sql"), "replica snapshot")
+      stub_database_configs(primary_config, replica)
+
+      expect(schema_paths.dump_path(primary_config, filename: filename) { default_path }).to eq(adjacent_history)
+    end
+
+    it "pairs the default history with the primary when the override omits client encoding" do
+      expect(schema_paths.dump_path(data_target, filename: filename) { default_path }).to eq(adjacent_history)
+    end
+
+    it "restores explicit history for a target that omits client encoding" do
+      File.write(adjacent_history, "data history")
+      ENV["DATA_SCHEMA"] = adjacent_history
+
+      history = schema_paths.restore_path(primary_config, primary_schema, data_target,
+        invoking_schema_path: primary_schema, filename: filename) { default_path }
+
+      expect(history).to eq(adjacent_history)
+    end
+  end
 end
