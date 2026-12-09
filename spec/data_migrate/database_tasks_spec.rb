@@ -780,6 +780,7 @@ describe DataMigrate::DatabaseTasks do
         end
 
         context "when Rails names two configurations for the same destination" do
+          let(:primary_options) { super().merge(options: "-c search_path=public") }
           let(:secondary_db_config) { ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "secondary", primary_options) }
 
           it "reads the named target's adjacent history when the schema paths link to the same snapshot" do

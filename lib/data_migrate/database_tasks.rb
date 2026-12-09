@@ -364,7 +364,7 @@ module DataMigrate
 
       # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
       return false unless postgresql_role_order(target) == postgresql_role_order(db_config)
-      return true if exact_match && !named_alias
+      return true if exact_match
 
       # Different pools, TLS policies, and other client settings can use the same migration history.
       destination = postgresql_history_destination(target.configuration_hash)
