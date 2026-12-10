@@ -9,14 +9,14 @@ Rake::Task.tasks.each do |task|
 end
 
 namespace :db do
-  # Rails resets restore schema versions; the matching data versions live in a separate snapshot.
-  task :reset do
-    DataMigrate::DatabaseTasks.restore_reset_data_schema
+  # Both reset tasks run db:setup. db:setup:all has its own prerequisites.
+  task :setup do
+    DataMigrate::DatabaseTasks.restore_setup_data_schema
   end
 
-  namespace :reset do
+  namespace :setup do
     task :all do
-      DataMigrate::DatabaseTasks.restore_reset_data_schema
+      DataMigrate::DatabaseTasks.restore_setup_data_schema
     end
   end
 

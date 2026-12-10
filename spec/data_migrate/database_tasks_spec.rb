@@ -279,8 +279,14 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
-      %w[db:migrate:with_data db:prepare:with_data].each do |task|
-        it "runs only newer data migrations after db:reset followed by #{task}" do
+      [
+        %w[db:reset db:migrate:with_data],
+        %w[db:reset db:prepare:with_data],
+        %w[db:reset:all db:migrate:with_data],
+        %w[db:drop db:setup db:migrate:with_data],
+        %w[db:drop db:setup:all db:migrate:with_data]
+      ].each do |tasks|
+        it "runs only newer data migrations for #{tasks.join(' → ')}" do
           allow(ActiveRecord::Tasks::DatabaseTasks).to receive(:load_seed)
           path = File.join(@directory, "data", "20200101000004_after_reset.rb")
           File.write(path, <<~RUBY)
@@ -290,15 +296,16 @@ describe DataMigrate::DatabaseTasks do
               end
             end
           RUBY
+          prepares_test = tasks.last == "db:prepare:with_data"
           expect(DataMigrate::DataMigrator).to receive(:run)
-            .with(:up, anything, 20200101000004).exactly(task == "db:prepare:with_data" ? 2 : 1).times.and_call_original
+            .with(:up, anything, 20200101000004).exactly(prepares_test ? 2 : 1).times.and_call_original
 
-          run_database_tasks("db:reset", task, environment: invoking_environment)
+          run_database_tasks(*tasks, environment: invoking_environment)
 
           @db_configs.each do |config|
             subject.with_temporary_connection(config) do |connection|
               if config.primary?
-                runs_new = config.env_name == invoking_environment || task == "db:prepare:with_data"
+                runs_new = config.env_name == invoking_environment || prepares_test
                 expect(connection.select_values("SELECT value FROM prepare_records")).to eq(runs_new ? ["new migration"] : [])
                 expected = runs_new ? schema_versions + [20200101000004] : schema_versions
                 expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(expected)

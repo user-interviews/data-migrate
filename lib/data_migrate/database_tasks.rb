@@ -315,7 +315,7 @@ module DataMigrate
       end
     end
 
-    def self.restore_reset_data_schema
+    def self.restore_setup_data_schema
       each_current_configuration(env) do |db_config|
         # Rails 8.1 added per-database formats and SCHEMA_FORMAT to the unscoped schema load.
         format = if db_config.respond_to?(:schema_format)
