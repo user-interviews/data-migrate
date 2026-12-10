@@ -236,6 +236,54 @@ describe DataMigrate::DatabaseTasks do
       expect(subject).to have_received(:load_seed).once
     end
 
+    describe "Rails test schema rebuilds" do
+      def rebuild_test_schema(task)
+        rails_tasks = ActiveRecord::Tasks::DatabaseTasks
+        migrations_paths = ActiveRecord::Migrator.migrations_paths
+        verbose = ActiveRecord::Schema.verbose
+        rails_tasks.env = "test"
+        ActiveRecord::Base.establish_connection(:test)
+        Rake.with_application do
+          Rake::Task.define_task("environment")
+          allow(rails_tasks).to receive(:setup_initial_database_yaml).and_return(@db_configs)
+          load File.join(Gem.loaded_specs.fetch("activerecord").full_gem_path, "lib/active_record/railties/databases.rake")
+          load File.expand_path("../../tasks/databases.rake", __dir__)
+          Rake::Task[task].invoke
+        end
+      ensure
+        ActiveRecord::Migrator.migrations_paths = migrations_paths
+        ActiveRecord::Schema.verbose = verbose
+        rails_tasks.env = invoking_environment
+        ActiveRecord::Base.establish_connection(invoking_environment.to_sym)
+      end
+
+      before do
+        DataMigrate.config.data_migrations_path = [File.join(@directory, "data")]
+        subject.prepare_all_with_data
+      end
+
+      %w[db:test:prepare db:test:load_schema:primary].each do |task|
+        it "restores data history after #{task} so the next prepare does not replay migrations" do
+          rebuild_test_schema(task)
+          test_primary, test_secondary = @db_configs.select { |config| config.env_name == "test" }
+          subject.with_temporary_connection(test_primary) do |connection|
+            expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions.map(&:to_i)).to match_array(schema_versions)
+            expect(connection.select_value("SELECT COUNT(*) FROM prepare_records")).to eq(0)
+          end
+          subject.with_temporary_connection(test_secondary) do
+            expect(DataMigrate::RailsHelper.data_schema_migration.table_exists?).to be(false)
+          end
+          expect(DataMigrate::DataMigrator).not_to receive(:run)
+          subject.prepare_all_with_data
+        end
+      end
+
+      it "leaves data history alone when only a different test database is rebuilt" do
+        expect(subject).not_to receive(:load)
+        rebuild_test_schema("db:test:load_schema:secondary")
+      end
+    end
+
     it "keeps ordinary migration scoped to development" do
       subject.migrate_with_data
 

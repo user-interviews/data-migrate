@@ -314,6 +314,15 @@ module DataMigrate
       end
     end
 
+    def self.restore_test_data_schema(name = nil)
+      with_temporary_pool_for_each(env: "test", name: name) do |pool|
+        db_config = pool.db_config
+        format = ENV.fetch("SCHEMA_FORMAT") { schema_format_for(db_config) }.to_sym
+        schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)
+        load_data_schema_for(db_config, schema_path) if schema_path
+      end
+    end
+
     def self.load_schema_for(db_config)
       schema_format = schema_format_for(db_config)
       schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, schema_format)
@@ -327,6 +336,10 @@ module DataMigrate
         nil
       )
 
+      load_data_schema_for(db_config, schema_path)
+    end
+
+    def self.load_data_schema_for(db_config, schema_path)
       schema_path = data_target_schema_path(db_config, schema_path)
       return unless schema_path
 
@@ -413,6 +426,7 @@ module DataMigrate
       :initialize_database_with_schema,
       :database_initialized?,
       :load_schema_for,
+      :load_data_schema_for,
       :data_target_schema_path,
       :same_data_destination?,
       :postgresql_role_order,

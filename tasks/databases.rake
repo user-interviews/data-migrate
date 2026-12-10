@@ -2,6 +2,12 @@
 
 require 'data_migrate/tasks/data_migrate_tasks'
 
+# Rails rebuilds the test schema before specs without going through db:prepare:with_data.
+Rake::Task.tasks.each do |task|
+  match = /\Adb:test:load_schema(?::([^:]+))?\z/.match(task.name)
+  task.enhance { DataMigrate::DatabaseTasks.restore_test_data_schema(match[1]) } if match
+end
+
 namespace :db do
   namespace :migrate do
     desc "Migrate the database data and schema (options: VERSION=x, VERBOSE=false)."
