@@ -9,12 +9,23 @@ Rake::Task.tasks.each do |task|
 end
 
 namespace :db do
+  # Rails resets restore schema versions; the matching data versions live in a separate snapshot.
+  task :reset do
+    DataMigrate::DatabaseTasks.restore_reset_data_schema
+  end
+
+  namespace :reset do
+    task :all do
+      DataMigrate::DatabaseTasks.restore_reset_data_schema
+    end
+  end
+
   namespace :migrate do
     desc "Migrate the database data and schema (options: VERSION=x, VERBOSE=false)."
     task :with_data => :load_config do
       DataMigrate::DatabaseTasks.migrate_with_data
       Rake::Task["db:_dump"].invoke
-      Rake::Task["data:dump"].invoke if DataMigrate::DatabaseTasks.data_database_selected?
+      DataMigrate::DatabaseTasks.with_data_database { Rake::Task["data:dump"].invoke }
     end
 
     namespace :redo do
