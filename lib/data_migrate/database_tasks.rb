@@ -389,8 +389,14 @@ module DataMigrate
       exact_match = target.configuration_hash == db_config.configuration_hash
       unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
         if target.adapter == "sqlite3"
-          # Each connection to :memory: owns a separate database.
-          return exact_match && target.database != ":memory:" && File.file?(File.expand_path(target.database.to_s, Rails.root))
+          return false unless exact_match && target.database != ":memory:"
+
+          # SQLite resolves file: URIs itself and reports an empty filename for memory databases.
+          if !named_alias && target.database.to_s.start_with?("file:")
+            return migration_connection.raw_connection.filename.present?
+          end
+
+          return File.file?(File.expand_path(target.database.to_s, Rails.root))
         end
 
         return exact_match && (!named_alias || %w[mysql2 trilogy].include?(target.adapter))

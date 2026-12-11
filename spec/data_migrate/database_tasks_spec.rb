@@ -236,6 +236,22 @@ describe DataMigrate::DatabaseTasks do
       expect(subject).to have_received(:load_seed).once
     end
 
+    %w[rwc memory].each do |mode|
+      it "matches a raw SQLite URI checkpoint according to its backing file (mode=#{mode})" do
+        flags = SQLite3::Constants::Open
+        options = {
+          adapter: "sqlite3", database: "file:#{@directory}/uri.db?mode=#{mode}",
+          flags: flags::URI | flags::READWRITE | flags::CREATE
+        }
+        config = ActiveRecord::DatabaseConfigurations::HashConfig.new(invoking_environment, "primary", options)
+        DataMigrate.config.db_configuration = options
+        subject.with_temporary_connection(config) do
+          expected = "schema.rb" if mode == "rwc"
+          expect(subject.send(:data_target_schema_path, config, "schema.rb")).to eq(expected)
+        end
+      end
+    end
+
     describe "Rails schema rebuilds" do
       def run_database_tasks(*tasks, environment: "test")
         rails_tasks = ActiveRecord::Tasks::DatabaseTasks
