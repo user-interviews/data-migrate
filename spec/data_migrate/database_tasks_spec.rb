@@ -182,14 +182,13 @@ describe DataMigrate::DatabaseTasks do
         )
       end
 
-      let(:pool) { ActiveRecord::Base.connection_pool }
       let(:rails_tasks) { ActiveRecord::Tasks::DatabaseTasks }
       let(:schema_path) { "spec/db/schema.rb" }
       let(:data_path) { ENV["DATA_SCHEMA"] || "spec/db/data_schema.rb" }
 
       before do
         allow(subject).to receive(:each_current_configuration).and_yield(db_config)
-        allow(subject).to receive(:with_temporary_pool).with(db_config).and_yield(pool)
+        allow(subject).to receive(:with_temporary_pool).with(db_config).and_yield
         allow(rails_tasks).to receive(:schema_dump_path).and_return(schema_path)
         allow(File).to receive(:exist?).and_call_original
         allow(File).to receive(:exist?).with(data_path).and_return(true)
