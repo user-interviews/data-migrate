@@ -214,16 +214,24 @@ module DataMigrate
       each_current_configuration(env) do |db_config|
         next unless db_config.primary?
 
-        with_temporary_pool(db_config) do |pool|
-          connection = pool.respond_to?(:lease_connection) ? pool.lease_connection : pool.connection
-          unless database_exists?(connection)
+        with_temporary_pool(db_config) do
+          begin
+            initialized = database_initialized?
+          rescue ActiveRecord::NoDatabaseError
             create(db_config)
-            if File.exist?(schema_dump_path(db_config))
-              load_schema(db_config, schema_format, nil)
-              load_schema_current(
-                :ruby,
-                ENV["DATA_SCHEMA"]
-              )
+            retry
+          end
+
+          format = db_config.respond_to?(:schema_format) ? db_config.schema_format : schema_format
+          unless initialized
+            rails_tasks = ActiveRecord::Tasks::DatabaseTasks
+            schema_path = rails_tasks.schema_dump_path(db_config, format)
+            if schema_path && File.exist?(schema_path)
+              rails_tasks.load_schema(db_config, format, schema_path)
+              data_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
+              if File.exist?(data_path) && data_target?(db_config)
+                load(data_path)
+              end
             end
 
             seed = true
@@ -231,7 +239,7 @@ module DataMigrate
 
           migrate_with_data
           if dump_schema_after_migration?
-            dump_schema(db_config)
+            ActiveRecord::Tasks::DatabaseTasks.dump_schema(db_config, format)
             DataMigrate::Tasks::DataMigrateTasks.dump
           end
         end
@@ -242,14 +250,27 @@ module DataMigrate
 
     private
 
-    def database_exists?(connection)
-      if connection.respond_to?(:database_exists?)  # Rails 7.1+
-        connection.database_exists?
+    def database_initialized?
+      if ActiveRecord::Tasks::DatabaseTasks.respond_to?(:migration_connection_pool)
+        ActiveRecord::Tasks::DatabaseTasks.migration_connection_pool.schema_migration.table_exists?
       else
-        connection.table_exists?(ActiveRecord::SchemaMigration.table_name)
+        DataMigrate::RailsHelper.schema_migration.table_exists?
       end
-    rescue ActiveRecord::NoDatabaseError
-      false
+    end
+
+    def data_target?(db_config)
+      configuration = DataMigrate.config.db_configuration
+      return true unless configuration
+      return false unless db_config.env_name == env
+
+      target = ActiveRecord::Base.configurations.resolve(configuration)
+      return true if target == db_config
+      return false if ActiveRecord::Base.configurations.configurations.include?(target)
+      return false unless target.configuration_hash == db_config.configuration_hash
+      return false if target.adapter == "sqlite3" && !File.file?(target.database.to_s)
+
+      # PostgreSQL applies session authorization and role in the specified order.
+      target.configuration_hash[:variables].to_a == db_config.configuration_hash[:variables].to_a
     end
 
     def dump_schema_after_migration?
