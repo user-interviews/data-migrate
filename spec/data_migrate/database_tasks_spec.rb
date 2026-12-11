@@ -144,6 +144,22 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
+      it "prepares a provisioned primary twice with an explicit data connection" do
+        ActiveRecord::Migration.drop_table("schema_migrations")
+        DataMigrate.config.db_configuration = db_config.configuration_hash
+        allow(subject).to receive(:migrate_with_data)
+        allow(subject).to receive(:dump_schema_after_migration?).and_return(false)
+        expect(subject).not_to receive(:create)
+        expect(subject).to receive(:load_seed).once
+        2.times { subject.prepare_all_with_data }
+
+        expect(ActiveRecord::Base.connection.table_exists?(:things)).to be(true)
+        expect(DataMigrate::RailsHelper.data_schema_migration.normalized_versions)
+          .to contain_exactly("20091231235959", "20171231235959")
+      ensure
+        ActiveRecord::Migration.drop_table("things", if_exists: true)
+      end
+
       # db:schema:load:with_data
       describe :load_schema_current do
         it "loads data_schema.rb and records the checksum of schema.rb" do
@@ -166,19 +182,20 @@ describe DataMigrate::DatabaseTasks do
         )
       end
 
-      let(:pool) { double("ConnectionPool") }
-      let(:connection) { double("Connection") }
+      let(:rails_tasks) { ActiveRecord::Tasks::DatabaseTasks }
+      let(:schema_path) { "spec/db/schema.rb" }
+      let(:data_path) { ENV["DATA_SCHEMA"] || "spec/db/data_schema.rb" }
 
       before do
         allow(subject).to receive(:each_current_configuration).and_yield(db_config)
-        allow(subject).to receive(:with_temporary_pool).with(db_config).and_yield(pool)
-        allow(pool).to receive(:lease_connection).and_return(connection)
-        allow(subject).to receive(:schema_dump_path).and_return("db/data_schema.rb")
-        allow(File).to receive(:exist?).and_return(true)
-        allow(subject).to receive(:load_schema)
-        allow(subject).to receive(:load_schema_current)
+        allow(subject).to receive(:with_temporary_pool).with(db_config).and_yield
+        allow(rails_tasks).to receive(:schema_dump_path).and_return(schema_path)
+        allow(File).to receive(:exist?).and_call_original
+        allow(File).to receive(:exist?).with(data_path).and_return(true)
+        allow(rails_tasks).to receive(:load_schema)
+        allow(subject).to receive(:load)
         allow(subject).to receive(:migrate_with_data)
-        allow(subject).to receive(:dump_schema)
+        allow(rails_tasks).to receive(:dump_schema)
         allow(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump)
         allow(subject).to receive(:load_seed)
 
@@ -188,28 +205,30 @@ describe DataMigrate::DatabaseTasks do
 
       context "when the database does not exist" do
         before do
-          allow(subject).to receive(:database_exists?).with(connection).and_return(false)
-          allow_any_instance_of(ActiveRecord::Tasks::DatabaseTasks).to receive(:create)
-            .and_return(true)
+          allow(subject).to receive(:database_initialized?) do
+            raise ActiveRecord::NoDatabaseError unless @created
+            false
+          end
+          allow_any_instance_of(ActiveRecord::Tasks::DatabaseTasks).to receive(:create) { @created = true }
         end
 
         it "creates the database" do
           expect_any_instance_of(ActiveRecord::Tasks::DatabaseTasks).to receive(:create)
-            .with(db_config)
+            .with(db_config) { @created = true }
           subject.prepare_all_with_data
         end
 
         it "loads the schema" do
-          expect(subject).to receive(:load_schema).with(
+          expect(rails_tasks).to receive(:load_schema).with(
             db_config,
             subject.send(:schema_format),
-            nil
+            schema_path
           )
           subject.prepare_all_with_data
         end
 
         it "loads the current data schema" do
-          expect(subject).to receive(:load_schema_current).with(:ruby, ENV["DATA_SCHEMA"])
+          expect(subject).to receive(:load).with(data_path)
           subject.prepare_all_with_data
         end
 
@@ -219,7 +238,7 @@ describe DataMigrate::DatabaseTasks do
         end
 
         it "dumps the schema after migration" do
-          expect(subject).to receive(:dump_schema).with(db_config)
+          expect(rails_tasks).to receive(:dump_schema).with(db_config, subject.send(:schema_format))
           expect(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump)
           subject.prepare_all_with_data
         end
@@ -230,19 +249,15 @@ describe DataMigrate::DatabaseTasks do
         end
       end
 
-      context "when the database exists" do
-        before do
-          allow(subject).to receive(:database_exists?).with(connection).and_return(true)
-        end
-
+      context "when the database is initialized" do
         it "does not create the database" do
           expect(ActiveRecord::Tasks::DatabaseTasks).not_to receive(:create)
           subject.prepare_all_with_data
         end
 
         it "does not load the schema" do
-          expect(subject).not_to receive(:load_schema)
-          expect(subject).not_to receive(:load_schema_current)
+          expect(rails_tasks).not_to receive(:load_schema)
+          expect(subject).not_to receive(:load)
           subject.prepare_all_with_data
         end
 
@@ -252,7 +267,7 @@ describe DataMigrate::DatabaseTasks do
         end
 
         it "dumps the schema after migration" do
-          expect(subject).to receive(:dump_schema).with(db_config)
+          expect(rails_tasks).to receive(:dump_schema).with(db_config, subject.send(:schema_format))
           expect(DataMigrate::Tasks::DataMigrateTasks).to receive(:dump)
           subject.prepare_all_with_data
         end
