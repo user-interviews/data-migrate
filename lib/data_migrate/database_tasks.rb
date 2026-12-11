@@ -191,7 +191,8 @@ module DataMigrate
         # The explicit connection belongs to the invocation, even when prepare also visits test.
         return unless environment == ActiveRecord::Tasks::DatabaseTasks.env
 
-        return ActiveRecord::Base.configurations.resolve(configuration)
+        target = ActiveRecord::Base.configurations.resolve(configuration)
+        return target.database_tasks? ? target : nil
       end
 
       ActiveRecord::Base.configurations.configs_for(env_name: environment).find(&:primary?)
@@ -387,9 +388,12 @@ module DataMigrate
     def self.same_data_destination?(target, db_config, named_alias)
       exact_match = target.configuration_hash == db_config.configuration_hash
       unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
-        return exact_match if !named_alias || %w[mysql2 trilogy].include?(target.adapter)
+        if target.adapter == "sqlite3"
+          # Each connection to :memory: owns a separate database.
+          return exact_match && target.database != ":memory:" && File.file?(File.expand_path(target.database.to_s, Rails.root))
+        end
 
-        return exact_match && target.adapter == "sqlite3" && File.file?(File.expand_path(target.database.to_s, Rails.root))
+        return exact_match && (!named_alias || %w[mysql2 trilogy].include?(target.adapter))
       end
 
       # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
