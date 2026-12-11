@@ -53,17 +53,18 @@ module DataMigrate
       end
     end
 
-    def db_configs_with_versions
+    def db_configs_with_versions(environment = ActiveRecord::Tasks::DatabaseTasks.env)
       db_configs_with_versions = Hash.new { |h, k| h[k] = [] }
 
-      with_temporary_pool_for_each do |pool|
-        db_config = pool.db_config
-        if db_config.primary?
-          versions_to_run = DataMigrate::DatabaseTasks.pending_data_migrations.map { |m| m[:version] }
+      if db_config = data_database_config(environment)
+        with_temporary_pool(db_config) do
+          DataMigrate::DataMigrator.create_data_schema_table
+          versions_to_run = pending_data_migrations.map { |migration| migration[:version] }
           target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
 
           versions_to_run.each do |version|
             next if target_version && target_version != version
+
             db_configs_with_versions[version] << DatabaseConfigurationWrapper.new(db_config)
           end
         end
@@ -120,20 +121,26 @@ module DataMigrate
       end
     end
 
-    def schema_dump_path(db_config, format = ActiveRecord.schema_format)
+    def schema_dump_path(db_config, format = nil)
+      format ||= schema_format
       return ENV["DATA_SCHEMA"] if ENV["DATA_SCHEMA"]
 
-      # We only require a schema.rb file for the primary database
+      # The default data schema path belongs to the primary database.
       return unless db_config.primary?
 
-      File.join(File.dirname(ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)), schema_file_type)
+      schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, format)
+      File.join(File.dirname(schema_path), schema_file_type) if schema_path
     end
 
     # Override this method from `ActiveRecord::Tasks::DatabaseTasks`
     # to ensure that the sha saved in ar_internal_metadata table
     # is from the original schema.rb file
     def schema_sha1(_file)
-      super(ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env, name: "primary")))
+      primary_db_config = ActiveRecord::Base.configurations.configs_for(
+        env_name: ActiveRecord::Tasks::DatabaseTasks.env,
+        name: "primary"
+      )
+      super(ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(primary_db_config, schema_format_for(primary_db_config)))
     end
 
     def forward(step = 1)
@@ -170,22 +177,40 @@ module DataMigrate
       sort&.downcase == "asc" ? sort_migrations(migrations) : sort_migrations(migrations).reverse
     end
 
-    def self.migrate_with_data
-      DataMigrate::DataMigrator.create_data_schema_table
+    def self.with_data_database(environment = ActiveRecord::Tasks::DatabaseTasks.env, &block)
+      db_config = data_database_config(environment)
+      with_temporary_pool(db_config, &block) if db_config
+    end
 
-      ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
+    def self.data_database_config(environment)
+      if configuration = DataMigrate.config.db_configuration
+        # The explicit connection belongs to the invocation, even when prepare also visits test.
+        return unless environment == ActiveRecord::Tasks::DatabaseTasks.env
 
-      # 7.2 removes the param for db_configs_with_versions in https://github.com/rails/rails/commit/9572fcb4a0bd5396436689a6a42613886871cd81
-      # 7.1 stable backported the change in https://github.com/rails/rails/commit/c53ec4b60980036b43528829d4b0b7457f759224
-      schema_mapped_versions = if Gem::Dependency.new("railties", ">= 7.1.4").match?("railties", Gem.loaded_specs["railties"].version, true)
-        ActiveRecord::Tasks::DatabaseTasks.db_configs_with_versions
-      else
-        db_configs = ActiveRecord::Base.configurations.configs_for(env_name: ActiveRecord::Tasks::DatabaseTasks.env)
-
-        ActiveRecord::Tasks::DatabaseTasks.db_configs_with_versions(db_configs)
+        target = ActiveRecord::Base.configurations.resolve(configuration)
+        return target.database_tasks? ? target : nil
       end
 
-      data_mapped_versions = DataMigrate::DatabaseTasks.db_configs_with_versions
+      ActiveRecord::Base.configurations.configs_for(env_name: environment).find(&:primary?)
+    end
+
+    def self.migrate_with_data(environment: ActiveRecord::Tasks::DatabaseTasks.env)
+      ActiveRecord::Migration.verbose = ENV["VERBOSE"] ? ENV["VERBOSE"] == "true" : true
+
+      schema_mapped_versions = Hash.new { |h, k| h[k] = [] }
+      target_version = ActiveRecord::Tasks::DatabaseTasks.target_version
+      with_temporary_pool_for_each(env: environment) do |pool|
+        # Migration contexts moved from connections to pools in Rails 7.2.
+        context = pool.respond_to?(:migration_context) ? pool.migration_context : pool.connection.migration_context
+
+        context.pending_migration_versions.each do |version|
+          next if target_version && target_version != version
+
+          schema_mapped_versions[version] << pool.db_config
+        end
+      end
+
+      data_mapped_versions = DataMigrate::DatabaseTasks.db_configs_with_versions(environment)
 
       mapped_versions = schema_mapped_versions.merge(data_mapped_versions) do |_key, schema_db_configs, data_db_configs|
         schema_db_configs + data_db_configs
@@ -203,54 +228,83 @@ module DataMigrate
             else
               ActiveRecord::Tasks::DatabaseTasks.migrate(version)
             end
+
+            # Before Rails 7.0.5, migrations record the process environment instead of the database's.
+            if ActiveRecord.gem_version < Gem::Version.new("7.0.5")
+              DataMigrate::RailsHelper.internal_metadata[:environment] = db_config.env_name
+            end
           end
         end
       end
     end
 
     def self.prepare_all_with_data
-      seed = false
+      original_db_config = migration_class.connection_db_config
+      db_configs = []
+      each_current_configuration(env) { |db_config| db_configs << db_config }
+      seed = initialize_missing_databases_with_data_schema(db_configs)
 
-      each_current_configuration(env) do |db_config|
-        next unless db_config.primary?
-
-        with_temporary_pool(db_config) do
-          begin
-            initialized = database_initialized?
-          rescue ActiveRecord::NoDatabaseError
-            create(db_config)
-            retry
-          end
-
-          format = db_config.respond_to?(:schema_format) ? db_config.schema_format : schema_format
-          unless initialized
-            rails_tasks = ActiveRecord::Tasks::DatabaseTasks
-            schema_path = rails_tasks.schema_dump_path(db_config, format)
-            if schema_path && File.exist?(schema_path)
-              rails_tasks.load_schema(db_config, format, schema_path)
-              data_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
-              if File.exist?(data_path) && data_target?(db_config)
-                load(data_path)
-              end
-            end
-
-            seed = true
-          end
-
-          migrate_with_data
-          if dump_schema_after_migration?
-            ActiveRecord::Tasks::DatabaseTasks.dump_schema(db_config, format)
-            DataMigrate::Tasks::DataMigrateTasks.dump
-          end
-        end
+      db_configs.map(&:env_name).uniq.each do |environment|
+        migrate_with_data(environment: environment)
       end
 
-      load_seed if seed
+      # Development and test commonly share dump paths; publish only the invoking environment.
+      invoking_db_configs = db_configs.select { |db_config| db_config.env_name == env }
+      if dump_schema_after_migration? && invoking_db_configs.any?
+        invoking_db_configs.each do |db_config|
+          with_temporary_pool(db_config) do
+            ActiveRecord::Tasks::DatabaseTasks.dump_schema(
+              db_config,
+              schema_format_for(db_config)
+            )
+          end
+        end
+
+        with_data_database(env) { DataMigrate::Tasks::DataMigrateTasks.dump }
+      end
+
+      return unless seed
+
+      # The entry connection may be secondary; seeds expect the invoking primary.
+      migration_class.establish_connection(env.to_sym)
+      load_seed
+    ensure
+      migration_class.establish_connection(original_db_config) if original_db_config
     end
 
-    private
+    def self.initialize_missing_databases_with_data_schema(db_configs)
+      seed = false
 
-    def database_initialized?
+      db_configs.each do |db_config|
+        seed = initialize_database_with_schema(db_config) || seed
+      end
+
+      seed
+    end
+
+    def self.initialize_database_with_schema(db_config)
+      seeded_database = false
+
+      with_temporary_pool(db_config) do
+        begin
+          database_initialized = database_initialized?
+        rescue ActiveRecord::NoDatabaseError
+          create(db_config)
+          retry
+        end
+
+        next if database_initialized
+
+        load_schema_for(db_config)
+        seeded_database = seeds?(db_config)
+      end
+
+      seeded_database
+    end
+
+    # Match Rails db:prepare behavior: a provisioned-but-empty database still
+    # needs the schema restored before migrations run.
+    def self.database_initialized?
       if ActiveRecord::Tasks::DatabaseTasks.respond_to?(:migration_connection_pool)
         ActiveRecord::Tasks::DatabaseTasks.migration_connection_pool.schema_migration.table_exists?
       else
@@ -258,20 +312,122 @@ module DataMigrate
       end
     end
 
-    def data_target?(db_config)
-      configuration = DataMigrate.config.db_configuration
-      return true unless configuration
-      return false unless db_config.env_name == env
+    def self.load_schema_for(db_config)
+      schema_format = schema_format_for(db_config)
+      schema_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(db_config, schema_format)
+      return unless schema_path && File.exist?(schema_path)
 
-      target = ActiveRecord::Base.configurations.resolve(configuration)
-      return true if target == db_config
-      return false if ActiveRecord::Base.configurations.configurations.include?(target)
-      return false unless target.configuration_hash == db_config.configuration_hash
-      return false if target.adapter == "sqlite3" && !File.file?(target.database.to_s)
+      # Call Rails' database task module directly. Invoking the mixed-in helper
+      # here can misresolve structure_load_flags during fresh setup.
+      ActiveRecord::Tasks::DatabaseTasks.load_schema(
+        db_config,
+        schema_format,
+        nil
+      )
 
-      # PostgreSQL applies session authorization and role in the specified order.
-      target.configuration_hash[:variables].to_a == db_config.configuration_hash[:variables].to_a
+      schema_path = data_target_schema_path(db_config, schema_path)
+      return unless schema_path
+
+      data_schema_path = ENV["DATA_SCHEMA"] || File.join(File.dirname(schema_path), schema_file_type)
+      return unless File.exist?(data_schema_path)
+
+      # The data schema is Ruby even when the Rails schema is SQL.
+      load(data_schema_path)
     end
+
+    def self.data_target_schema_path(db_config, schema_path)
+      target = data_database_config(db_config.env_name)
+      return unless target
+      return schema_path if target == db_config
+
+      named_alias = ActiveRecord::Base.configurations.configurations.include?(target)
+      if named_alias
+        return unless DataMigrate.config.db_configuration && target.env_name == db_config.env_name && target.database_tasks?
+        # The first alias to load the shared snapshot initializes the database for both names.
+        target_path = ActiveRecord::Tasks::DatabaseTasks.schema_dump_path(target, schema_format_for(target))
+        return unless target_path && File.identical?(schema_path, target_path)
+        schema_path = target_path
+      end
+
+      schema_path if same_data_destination?(target, db_config, named_alias)
+    end
+
+    def self.same_data_destination?(target, db_config, named_alias)
+      exact_match = target.configuration_hash == db_config.configuration_hash
+      unless target.adapter == "postgresql" && db_config.adapter == "postgresql"
+        if target.adapter == "sqlite3"
+          return false unless exact_match && target.database != ":memory:"
+
+          # SQLite resolves file: URIs itself and reports an empty filename for memory databases.
+          if target.database.to_s.start_with?("file:")
+            return migration_connection.raw_connection.filename.present?
+          end
+
+          return File.file?(File.expand_path(target.database.to_s, Rails.root))
+        end
+
+        return exact_match && (!named_alias || %w[mysql2 trilogy].include?(target.adapter))
+      end
+
+      # SET SESSION AUTHORIZATION resets ROLE, so hash equality alone can match different schemas.
+      return false unless postgresql_role_order(target) == postgresql_role_order(db_config)
+      return true if exact_match
+
+      # Different pools, TLS policies, and other client settings can use the same migration history.
+      destination = postgresql_history_destination(target.configuration_hash)
+      destination && destination == postgresql_history_destination(db_config.configuration_hash)
+    end
+
+    def self.postgresql_role_order(db_config)
+      variables = db_config.configuration_hash[:variables] || {}
+      variables.compact.keys.map { |key| key.to_s.downcase } & %w[role session_authorization]
+    end
+
+    def self.postgresql_history_destination(config)
+      database = config[:database] || config[:dbname]
+      return if database.blank? || database.to_s.match?(%r{=|://})
+      return if config[:service] || ENV["PGSERVICE"] || config[:options].present? || ENV["PGOPTIONS"].present?
+      return if config[:target_session_attrs] || ENV["PGTARGETSESSIONATTRS"] || config[:load_balance_hosts] || ENV["PGLOADBALANCEHOSTS"]
+
+      host = config[:host] || ENV["PGHOST"]
+      address = config[:hostaddr] || ENV["PGHOSTADDR"]
+      port = config[:port].presence || ENV["PGPORT"].presence
+      port ||= ::PG::Connection.conndefaults.find { |option| option[:keyword] == "port" }.fetch(:compiled)
+      return if [host, address, port].any? { |value| value.is_a?(Array) || value.to_s.include?(",") }
+
+      variables = (config[:variables] || {}).stringify_keys.compact.transform_keys(&:downcase)
+      return unless variables.keys.all? { |name| name.match?(/\A[\w.]+\z/) }
+
+      user = config[:username] || config[:user] || ENV["PGUSER"]
+      search_path = config[:schema_search_path] || config[:schema_order]
+      [database, host, address, port.to_s, user, search_path, variables.slice("search_path", "role", "session_authorization")]
+    end
+
+    def self.seeds?(db_config)
+      return db_config.seeds? if db_config.respond_to?(:seeds?)
+
+      db_config.primary?
+    end
+
+    def self.schema_format_for(db_config)
+      return db_config.schema_format if db_config.respond_to?(:schema_format)
+
+      schema_format
+    end
+
+    private_class_method :data_database_config,
+      :initialize_missing_databases_with_data_schema,
+      :initialize_database_with_schema,
+      :database_initialized?,
+      :load_schema_for,
+      :data_target_schema_path,
+      :same_data_destination?,
+      :postgresql_role_order,
+      :postgresql_history_destination,
+      :seeds?,
+      :schema_format_for
+
+    private
 
     def dump_schema_after_migration?
       ActiveRecord.dump_schema_after_migration
