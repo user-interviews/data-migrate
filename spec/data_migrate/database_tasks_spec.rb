@@ -304,6 +304,13 @@ describe DataMigrate::DatabaseTasks do
         let(:excluded_database_name) { database_name }
         let(:exclusion_options) { options }
 
+        it "skips data migration discovery and dumping when the excluded database is the explicit target" do
+          DataMigrate.config.db_configuration = database_name.to_sym
+          expect(DataMigrate::DataMigrator).not_to receive(:create_data_schema_table)
+          expect(subject.db_configs_with_versions).to be_empty
+          expect { |block| subject.with_data_database(&block) }.not_to yield_control
+        end
+
         it "prepares selected databases without initializing, migrating, or dumping excluded databases" do
           entry_config = ActiveRecord::Base.connection_db_config
 
@@ -673,6 +680,17 @@ describe DataMigrate::DatabaseTasks do
 
         configurations = ActiveRecord::DatabaseConfigurations.new([primary_db_config, secondary_db_config])
         allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
+      end
+
+      context "with a raw SQLite in-memory data target" do
+        let(:primary_db_config) do
+          ActiveRecord::DatabaseConfigurations::HashConfig.new("test", "primary", adapter: "sqlite3", database: ":memory:")
+        end
+
+        it "does not restore the primary checkpoint for the separate in-memory database" do
+          DataMigrate.config.db_configuration = primary_db_config.configuration_hash
+          expect(subject.send(:data_target_schema_path, primary_db_config, primary_structure_path)).to be_nil
+        end
       end
 
       %w[mysql2 trilogy].each do |adapter|
