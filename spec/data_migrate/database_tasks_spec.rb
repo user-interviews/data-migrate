@@ -236,18 +236,24 @@ describe DataMigrate::DatabaseTasks do
       expect(subject).to have_received(:load_seed).once
     end
 
-    %w[rwc memory].each do |mode|
-      it "matches a raw SQLite URI checkpoint according to its backing file (mode=#{mode})" do
+    %w[rwc memory].product(%i[raw named]).each do |mode, target|
+      it "matches a #{target} SQLite URI checkpoint according to its backing file (mode=#{mode})" do
         flags = SQLite3::Constants::Open
         options = {
-          adapter: "sqlite3", database: "file:#{@directory}/uri.db?mode=#{mode}",
+          adapter: "sqlite3", database: "file:#{@directory}/uri.db?mode=#{mode}", schema_dump: "schema.rb",
           flags: flags::URI | flags::READWRITE | flags::CREATE
         }
-        config = ActiveRecord::DatabaseConfigurations::HashConfig.new(invoking_environment, "primary", options)
-        DataMigrate.config.db_configuration = options
-        subject.with_temporary_connection(config) do
-          expected = "schema.rb" if mode == "rwc"
-          expect(subject.send(:data_target_schema_path, config, "schema.rb")).to eq(expected)
+        configs = %w[primary secondary].map do |name|
+          ActiveRecord::DatabaseConfigurations::HashConfig.new(invoking_environment, name, options)
+        end
+        allow(ActiveRecord::Base).to receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new(configs))
+        allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new(invoking_environment))
+        DataMigrate.config.db_configuration = target == :named ? :secondary : options
+        snapshot = File.join(@directory, "schema.rb")
+        File.write(snapshot, "")
+        subject.with_temporary_connection(configs.first) do
+          expected = snapshot if mode == "rwc"
+          expect(subject.send(:data_target_schema_path, configs.first, snapshot)).to eq(expected)
         end
       end
     end

@@ -392,7 +392,7 @@ module DataMigrate
           return false unless exact_match && target.database != ":memory:"
 
           # SQLite resolves file: URIs itself and reports an empty filename for memory databases.
-          if !named_alias && target.database.to_s.start_with?("file:")
+          if target.database.to_s.start_with?("file:")
             return migration_connection.raw_connection.filename.present?
           end
 
